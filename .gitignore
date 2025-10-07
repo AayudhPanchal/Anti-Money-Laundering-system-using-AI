@@ -1,3 +1,4 @@
 Datasets/*
 __pycache__/*
 venv/*
+Models/*
