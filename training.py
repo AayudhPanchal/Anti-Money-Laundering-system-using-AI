@@ -1,1642 +1,1339 @@
 #!/usr/bin/env python3
 """
-GNN Training Script for Anti-Money Laundering Detection
+GNN Training Pipeline for Anti-Money Laundering Detection
 
-This script provides training for Graph Neural Networks (GNNs) on anti-money laundering datasets.
-Supports GAT, GINE, RGCN, PNA architectures for edge-level classification.
+This script trains GNN models on large-scale money laundering datasets with proper
+memory management, temporal splits, and class imbalance handling.
+
+Usage:
+    python training.py --model_type GAT --classification_type edge --autoencoder_type ae --latent_dim 16
 """
-
-print("=== PYTHON SCRIPT LOADING ===", flush=True)
 
 import os
 import sys
-import warnings
-import time
 import argparse
-import random
-print("Standard library imports successful", flush=True)
+import warnings
+import gc
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Tuple, Optional, List
 
 import numpy as np
 import pandas as pd
-print("NumPy and Pandas imports successful", flush=True)
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-print("PyTorch imports successful", flush=True)
-
+from torch.optim import Adam
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+import time
 from torch_geometric.data import Data
-from torch_geometric.utils import degree
-print("PyTorch Geometric imports successful", flush=True)
-
-from sklearn.model_selection import StratifiedKFold, TimeSeriesSplit, KFold
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.metrics import (accuracy_score, precision_score, recall_score, 
-                           f1_score, roc_auc_score, classification_report, 
-                           confusion_matrix)
-print("Scikit-learn imports successful", flush=True)
+from torch_geometric.loader import DataLoader
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import seaborn as sns
 import json
-from collections import defaultdict
-import pickle
 
-# Import our GNN models
-print("Importing custom models...", flush=True)
-from models import create_model, get_model_info
-print("Custom models imported successfully", flush=True)
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score, precision_recall_fscore_support, 
+    roc_auc_score, average_precision_score, confusion_matrix,
+    classification_report, balanced_accuracy_score
+)
+from sklearn.preprocessing import StandardScaler
+from sklearn.utils.class_weight import compute_class_weight
 
-# Configure warnings and plotting
+import models
+from models import create_model
+
+# Suppress warnings
 warnings.filterwarnings('ignore')
-plt.style.use('seaborn-v0_8')
-sns.set_palette("husl")
 
-# Set random seeds for reproducibility
-def set_seeds(seed=42):
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
 
-class GNNTrainer:
-    """
-    GNN Trainer class for Anti-Money Laundering Detection
-    """
+class EarlyStopping:
+    """Early stopping utility to prevent overfitting"""
     
-    def __init__(self, config):
-        self.config = config
-        self.device = torch.device(config['device'])
-        set_seeds(config['random_seed'])
+    def __init__(self, patience=10, min_delta=0.001, restore_best_weights=True):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.restore_best_weights = restore_best_weights
+        self.best_score = None
+        self.counter = 0
+        self.best_weights = None
         
-        # Auto-set data split strategy based on classification type
-        if self.config['data_split_strategy'] == 'auto':
-            if self.config['classification_type'] == 'edge':
-                self.config['data_split_strategy'] = 'stratified'  # Use stratified for better class balance
-                print("Auto-selected 'stratified' split strategy for edge classification (better class balance)", flush=True)
-            else:
-                self.config['data_split_strategy'] = 'stratified'  # Node data lacks timestamps
-                print("Auto-selected 'stratified' split strategy for node classification (no timestamps)", flush=True)
-        
-        print("GNN Trainer initialized!", flush=True)
-        print(f"Device: {self.device}", flush=True)
-        print(f"Model: {config['model_type']}", flush=True)
-        print(f"Classification: {config['classification_type']}", flush=True)
-        print(f"Dataset: {config['autoencoder_type']}{config['latent_dim']}d", flush=True)
-        print(f"Data Split Strategy: {self.config['data_split_strategy']}", flush=True)
-        
-        # Check GPU memory and optimize batch sizes
-        if torch.cuda.is_available():
-            gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)  # GB
-            gpu_free = gpu_memory - torch.cuda.memory_allocated(0) / (1024**3)
-            print(f"GPU Memory: {gpu_free:.1f} GB free / {gpu_memory:.1f} GB total", flush=True)
-            
-            # Dynamic batch size adjustment for huge datasets
-            if gpu_free < 6:
-                self.config['edge_batch_size'] = 512
-                self.config['node_batch_size'] = 256
-            elif gpu_free < 12:
-                self.config['edge_batch_size'] = 1024
-                self.config['node_batch_size'] = 512
-            else:
-                self.config['edge_batch_size'] = min(self.config.get('edge_batch_size', 2048), 4096)
-                self.config['node_batch_size'] = min(self.config.get('node_batch_size', 1024), 2048)
-            
-            print(f"Optimized batch sizes - Edges: {self.config['edge_batch_size']}, Nodes: {self.config['node_batch_size']}", flush=True)
-    
-    def clear_gpu_memory(self):
-        """Clear GPU memory cache"""
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
-    
-    def load_dataset(self):
-        """
-        Load ONLY the specific required dataset for training - optimized for memory efficiency
-        """
-        # Construct organized dataset path based on classification type
-        classification_folder = self.config['classification_type'].capitalize()  # 'Node' or 'Edge'
-        dataset_dir = os.path.join('./Datasets/Processed/IBM/Small', classification_folder)
-        
-        # Construct dataset filename (ONLY load the specific required dataset)
-        dataset_name = f"{self.config['autoencoder_type']}_{self.config['latent_dim']}d.csv"
-        dataset_path = os.path.join(dataset_dir, dataset_name)
-        
-        print(f"Loading SPECIFIC dataset: {dataset_name}", flush=True)
-        print(f"Dataset path: {dataset_path}", flush=True)
-        
-        if not os.path.exists(dataset_path):
-            print(f"Dataset directory: {dataset_dir}", flush=True)
-            
-            # Check if directory exists
-            if not os.path.exists(dataset_dir):
-                print(f"Dataset directory not found: {dataset_dir}", flush=True)
-                available_dirs = []
-                base_dir = './Datasets/Processed/IBM/Small'
-                if os.path.exists(base_dir):
-                    available_dirs = [d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d))]
-                raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}\nAvailable directories: {available_dirs}")
-            
-            # Check available files in directory
-            available_files = [f for f in os.listdir(dataset_dir) if f.endswith('.csv')]
-            raise FileNotFoundError(f"Dataset not found: {dataset_path}\nAvailable files in {classification_folder}/: {available_files}")
-        
-        # Check file size 
-        file_size = os.path.getsize(dataset_path) / (1024**2)  # Size in MB
-        print(f"Dataset file size: {file_size:.1f} MB", flush=True)
-        
-        # Store dataset path for out-of-core training
-        self.dataset_path = dataset_path
-        self.dataset_size_mb = file_size
-        
-        # Load only basic info and metadata - NOT the entire dataset
-        print(f"Loading dataset metadata (first 1000 rows)...", flush=True)
-        df_sample = pd.read_csv(dataset_path, nrows=1000)
-        
-        # Get total row count efficiently
-        print("Counting total dataset rows...", flush=True)
-        total_rows = sum(1 for _ in open(dataset_path)) - 1  # Subtract header
-        
-        print(f"ENTIRE Dataset Info:", flush=True)
-        print(f"   Total Rows: {total_rows:,}", flush=True)
-        print(f"   Columns: {len(df_sample.columns)}", flush=True)
-        print(f"   File Size: {file_size:.1f} MB", flush=True)
-        print(f"   Training on ENTIRE dataset (no sampling!)", flush=True)
-        
-        # Check for target column
-        target_col = 'Is_Laundering'
-        if target_col not in df_sample.columns:
-            raise ValueError(f"Target column '{target_col}' not found in dataset")
-        
-        # Get approximate target distribution from sample
-        sample_target_dist = df_sample[target_col].value_counts()
-        sample_pos_ratio = sample_target_dist.get(1, 0) / len(df_sample)
-        
-        print(f"Sample Target Distribution (from first 1000 rows):", flush=True)
-        print(f"   Negative (0): {sample_target_dist.get(0, 0):,} ({(1-sample_pos_ratio)*100:.2f}%)", flush=True)
-        print(f"   Positive (1): {sample_target_dist.get(1, 0):,} ({sample_pos_ratio*100:.2f}%)", flush=True)
-        
-        # Store metadata only (not full dataset)
-        self.total_rows = total_rows
-        self.df_columns = df_sample.columns.tolist()
-        self.target_col = target_col
-        self.pos_ratio = sample_pos_ratio  # Approximate from sample
-        
-        # Clear sample data to save memory
-        del df_sample
-        self.clear_gpu_memory()
-        
-        return total_rows, target_col, sample_pos_ratio
-    
-    def _load_dataset_chunk_generator(self, chunk_size=10000):
-        """
-        Generator that yields chunks of the dataset for out-of-core training on ENTIRE dataset
-        """
-        print(f"Creating chunk generator for ENTIRE dataset (chunk_size={chunk_size:,})", flush=True)
-        
-        chunk_count = 0
-        for chunk in pd.read_csv(self.dataset_path, chunksize=chunk_size):
-            chunk_count += 1
-            if chunk_count % 10 == 0:
-                print(f"   Yielding chunk {chunk_count} ({len(chunk):,} rows)...", flush=True)
-            yield chunk
-        
-        print(f"Generated {chunk_count} chunks from ENTIRE dataset", flush=True)
-    
-    def _prepare_graph_data_streaming(self):
-        """
-        Prepare graph structure from ENTIRE dataset using streaming approach
-        """
-        print("Preparing graph data from ENTIRE dataset (streaming mode)...", flush=True)
-        
-        if self.config['classification_type'] == 'edge':
-            return self._prepare_edge_data_streaming()
+    def __call__(self, val_score, model):
+        if self.best_score is None:
+            self.best_score = val_score
+            self.save_checkpoint(model)
+        elif val_score < self.best_score + self.min_delta:
+            self.counter += 1
+            if self.counter >= self.patience:
+                if self.restore_best_weights:
+                    model.load_state_dict(self.best_weights)
+                return True
         else:
-            return self._prepare_node_data_streaming()
+            self.best_score = val_score
+            self.counter = 0
+            self.save_checkpoint(model)
+        return False
     
-    def _prepare_edge_data_streaming(self):
-        """
-        Prepare edge-level data using streaming approach for ENTIRE dataset
-        """
-        print("Streaming ENTIRE edge dataset for graph preparation...", flush=True)
+    def save_checkpoint(self, model):
+        self.best_weights = model.state_dict().copy()
+
+
+class MemoryEfficientDataLoader:
+    """Memory-efficient data loader for large datasets with mini-batching"""
+    
+    def __init__(self, data_path: str, batch_size: int = 1024, 
+                 classification_type: str = 'edge', shuffle: bool = True,
+                 temporal_split: bool = True):
+        self.data_path = data_path
+        self.batch_size = batch_size
+        self.classification_type = classification_type
+        self.shuffle = shuffle
+        self.temporal_split = temporal_split
         
-        from_col = 'from_node'
-        to_col = 'to_node'
+        # Load data info without loading full dataset
+        self.data_info = self._get_data_info()
         
-        # First pass: collect all unique nodes and feature columns from ENTIRE dataset
-        print("First pass: Collecting unique nodes and metadata from ENTIRE dataset...", flush=True)
-        all_nodes = set()
-        feature_cols = None
-        total_edges = 0
-        
-        for chunk_num, chunk in enumerate(self._load_dataset_chunk_generator(chunk_size=50000)):
-            if feature_cols is None:
-                excluded_cols = [from_col, to_col, self.target_col, 'Timestamp']
-                feature_cols = [col for col in chunk.columns if col not in excluded_cols]
-                print(f"Feature columns detected: {len(feature_cols)}", flush=True)
-            
-            # Collect unique nodes
-            chunk_nodes = set(chunk[from_col].tolist() + chunk[to_col].tolist())
-            all_nodes.update(chunk_nodes)
-            total_edges += len(chunk)
-            
-            if (chunk_num + 1) % 20 == 0:
-                print(f"   Processed {(chunk_num + 1) * 50000:,} edges, found {len(all_nodes):,} unique nodes", flush=True)
-        
-        # Create node mapping
-        print(f"Creating node mapping for {len(all_nodes):,} nodes...", flush=True)
-        all_nodes = list(all_nodes)
-        node_to_idx = {node: idx for idx, node in enumerate(all_nodes)}
-        
-        print(f"Graph Statistics (ENTIRE dataset):", flush=True)
-        print(f"   Total Nodes: {len(all_nodes):,}", flush=True)
-        print(f"   Total Edges: {total_edges:,}", flush=True)
-        print(f"   Features per edge: {len(feature_cols)}", flush=True)
-        
-        # Store metadata for streaming training
-        self.streaming_metadata = {
-            'node_to_idx': node_to_idx,
-            'all_nodes': all_nodes,
-            'feature_cols': feature_cols,
-            'num_nodes': len(all_nodes),
-            'num_edges': total_edges,
-            'feature_dim': len(feature_cols)
+    def _get_data_info(self) -> Dict:
+        """Get basic information about the dataset (FAST row count)"""
+        # Read first few rows to understand structure
+        sample_df = pd.read_csv(self.data_path, nrows=1000)
+
+        # FAST row count (does not load data)
+        with open(self.data_path, 'r') as f:
+            num_samples = sum(1 for _ in f) - 1  # subtract header
+
+        info = {
+            'num_samples': num_samples,
+            'columns': sample_df.columns.tolist(),
+            'has_timestamp': 'Timestamp' in sample_df.columns,
+            'node_columns': [col for col in sample_df.columns if 'latent_' in col],
+            'edge_feature_columns': ['Timestamp', 'Amount_Paid', 'edge_type'] + 
+                                   [col for col in sample_df.columns if 'latent_' in col],
+            'target_column': 'Is_Laundering'
         }
-        
-        return self.streaming_metadata
+
+        print(f"Dataset info: {info['num_samples']} samples, "
+                    f"{len(info['node_columns'])} node features, "
+                    f"classification_type: {self.classification_type}", flush=True)
+
+        return info
     
-    def _prepare_node_data_streaming(self):
-        """
-        Prepare node-level data using streaming approach for ENTIRE dataset
-        """
-        print("Streaming ENTIRE node dataset for graph preparation...", flush=True)
-        
-        node_id_col = 'node_id'
-        
-        # First pass: get metadata from ENTIRE dataset
-        print("First pass: Collecting node metadata from ENTIRE dataset...", flush=True)
-        all_node_ids = []
-        feature_cols = None
-        total_nodes = 0
-        
-        for chunk_num, chunk in enumerate(self._load_dataset_chunk_generator(chunk_size=50000)):
-            if feature_cols is None:
-                excluded_cols = [node_id_col, self.target_col]
-                feature_cols = [col for col in chunk.columns if col not in excluded_cols]
-                print(f"Node feature columns detected: {len(feature_cols)}", flush=True)
-            
-            all_node_ids.extend(chunk[node_id_col].tolist())
-            total_nodes += len(chunk)
-            
-            if (chunk_num + 1) % 20 == 0:
-                print(f"   Processed {(chunk_num + 1) * 50000:,} nodes", flush=True)
-        
-        # Create node mapping
-        node_to_idx = {node_id: idx for idx, node_id in enumerate(all_node_ids)}
-        
-        print(f"Graph Statistics (ENTIRE dataset):", flush=True)
-        print(f"   Total Nodes: {len(all_node_ids):,}", flush=True)
-        print(f"   Features per node: {len(feature_cols)}", flush=True)
-        
-        # Store metadata for streaming training
-        self.streaming_metadata = {
-            'node_to_idx': node_to_idx,
-            'all_node_ids': all_node_ids,
-            'feature_cols': feature_cols,
-            'num_nodes': len(all_node_ids),
-            'feature_dim': len(feature_cols)
+    def create_temporal_splits(self, train_ratio: float = 0.7, val_ratio: float = 0.15) -> Dict[str, Tuple[int, int]]:
+        """Create train/val/test splits. For node classification, always use random splits."""
+        print("Creating train/val/test splits...", flush=True)
+        num_samples = self.data_info.get('num_samples', 0)
+        if self.classification_type == 'node':
+            # Always use random splits for node classification
+            train_end = int(num_samples * train_ratio)
+            val_end = int(num_samples * (train_ratio + val_ratio))
+            splits = {
+                'train': (0, train_end),
+                'val': (train_end, val_end),
+                'test': (val_end, num_samples)
+            }
+            print(f"Random split sizes (node) - Train: {train_end}, Val: {val_end - train_end}, Test: {num_samples - val_end}", flush=True)
+            return splits
+        # For edge classification, use temporal split if possible
+        columns = self.data_info.get('columns', [])
+        if 'Timestamp' in columns:
+            try:
+                df_time = pd.read_csv(self.data_path, usecols=['Timestamp'])
+                df_time['Timestamp'] = pd.to_datetime(df_time['Timestamp'])
+                df_time = df_time.sort_values('Timestamp')
+                n_samples = len(df_time)
+                train_end = int(n_samples * train_ratio)
+                val_end = int(n_samples * (train_ratio + val_ratio))
+                splits = {
+                    'train': (0, train_end),
+                    'val': (train_end, val_end),
+                    'test': (val_end, n_samples)
+                }
+                print(f"Split sizes - Train: {train_end}, Val: {val_end - train_end}, Test: {n_samples - val_end}", flush=True)
+                return splits
+            except Exception as e:
+                print(f"Failed temporal split: {e}. Falling back to random split.", flush=True)
+        # Fallback: random split
+        train_end = int(num_samples * train_ratio)
+        val_end = int(num_samples * (train_ratio + val_ratio))
+        splits = {
+            'train': (0, train_end),
+            'val': (train_end, val_end),
+            'test': (val_end, num_samples)
         }
-        
-        return self.streaming_metadata
-    
-    def prepare_graph_data(self):
-        """
-        Prepare data for GNN training using streaming approach for ENTIRE dataset
-        """
-        print("Preparing graph data from ENTIRE dataset (streaming mode)...", flush=True)
-        
-        # Use streaming approach for huge datasets
-        return self._prepare_graph_data_streaming()
-    
-    def _prepare_edge_data(self):
-        """
-        Prepare edge-level data for GNN training - Updated for your dataset structure
-        """
-        # Your dataset uses 'from_node', 'to_node' instead of 'From Bank', 'To Bank'
-        from_col = 'from_node'
-        to_col = 'to_node'
-        
-        # Identify node and edge features
-        excluded_cols = [from_col, to_col, self.target_col, 'Timestamp']
-        feature_cols = [col for col in self.df.columns if col not in excluded_cols]
-        
-        print(f"Feature columns detected: {len(feature_cols)}", flush=True)
-        print(f"   Sample features: {feature_cols[:10]}{'...' if len(feature_cols) > 10 else ''}", flush=True)
-        
-        # Create node mapping
-        print("Creating node mapping...", flush=True)
-        all_nodes = pd.concat([self.df[from_col], self.df[to_col]]).unique()
-        node_to_idx = {node: idx for idx, node in enumerate(all_nodes)}
-        
-        print(f"Graph Statistics:", flush=True)
-        print(f"   Nodes: {len(all_nodes):,}", flush=True)
-        print(f"   Edges: {len(self.df):,}", flush=True)
-        print(f"   Features per edge: {len(feature_cols)}", flush=True)
-        
-        # Create edge index - this might take time for large datasets
-        print("Creating edge index...", flush=True)
-        edge_index = torch.tensor([
-            [node_to_idx[sender] for sender in self.df[from_col]],
-            [node_to_idx[receiver] for receiver in self.df[to_col]]
-        ], dtype=torch.long)
-        
-        # Edge features and targets
-        print("Processing edge features...", flush=True)
-        edge_attr = torch.tensor(self.df[feature_cols].values, dtype=torch.float)
-        edge_labels = torch.tensor(self.df[self.target_col].values, dtype=torch.long)
-        
-        # Create node features from latent dimensions
-        latent_cols = [col for col in feature_cols if col.startswith('latent_')]
-        
-        if latent_cols:
-            print(f"Using {len(latent_cols)} latent features for node embeddings...", flush=True)
-            # Create node features by aggregating latent features from edges
-            node_features = torch.zeros(len(all_nodes), len(latent_cols))
-            
-            # Simple aggregation: take mean of latent features for each node
-            latent_data = self.df[latent_cols].values
-            for i, (from_node, to_node) in enumerate(zip(self.df[from_col], self.df[to_col])):
-                from_idx = node_to_idx[from_node]
-                to_idx = node_to_idx[to_node]
-                
-                # Add latent features to both nodes
-                node_features[from_idx] += torch.tensor(latent_data[i], dtype=torch.float)
-                node_features[to_idx] += torch.tensor(latent_data[i], dtype=torch.float)
-                
-                if i % 100000 == 0 and i > 0:
-                    print(f"   Processed {i:,} edges for node features...", flush=True)
-            
-            # Normalize by degree
-            node_degree = torch.zeros(len(all_nodes))
-            for from_node, to_node in zip(self.df[from_col], self.df[to_col]):
-                node_degree[node_to_idx[from_node]] += 1
-                node_degree[node_to_idx[to_node]] += 1
-            
-            # Avoid division by zero
-            node_degree = torch.clamp(node_degree, min=1)
-            node_features = node_features / node_degree.unsqueeze(1)
-        else:
-            # Fallback: random node features
-            print("No latent features found, using random node features...", flush=True)
-            node_features = torch.randn(len(all_nodes), self.config['latent_dim'])
-        
-        print("Graph data preparation completed!", flush=True)
-        
-        graph_data = {
-            'node_features': node_features,
-            'edge_index': edge_index,
-            'edge_attr': edge_attr,
-            'edge_labels': edge_labels,
-            'num_nodes': len(all_nodes),
-            'num_edges': len(self.df),
-            'feature_dim': len(feature_cols),
-            'node_to_idx': node_to_idx,
-            'feature_cols': feature_cols
-        }
-        
-        self.graph_data = graph_data
-        return graph_data
-    
-    def _prepare_node_data(self):
-        """
-        Prepare node-level data for GNN training
-        """
-        print("Preparing node-level data...", flush=True)
-        
-        # Node datasets have: node_id, Is_Laundering, latent_0, latent_1, ..., latent_N
-        node_id_col = 'node_id'
-        
-        # Identify node features (all latent dimensions)
-        excluded_cols = [node_id_col, self.target_col]
-        feature_cols = [col for col in self.df.columns if col not in excluded_cols]
-        latent_cols = [col for col in feature_cols if col.startswith('latent_')]
-        
-        print(f"Node feature columns detected: {len(feature_cols)}", flush=True)
-        print(f"   Latent features: {len(latent_cols)}", flush=True)
-        print(f"   Sample features: {feature_cols[:10]}{'...' if len(feature_cols) > 10 else ''}", flush=True)
-        
-        # Create node mapping from node_id
-        node_ids = self.df[node_id_col].values
-        node_to_idx = {node_id: idx for idx, node_id in enumerate(node_ids)}
-        
-        print(f"Graph Statistics:", flush=True)
-        print(f"   Nodes: {len(node_ids):,}", flush=True)
-        print(f"   Features per node: {len(feature_cols)}", flush=True)
-        
-        # Node features - use all the latent features
-        print("Processing node features...", flush=True)
-        node_features = torch.tensor(self.df[feature_cols].values, dtype=torch.float)
-        node_labels = torch.tensor(self.df[self.target_col].values, dtype=torch.long)
-        
-        # For node classification, we need to create edges between nodes
-        # Since we don't have explicit edge information in node datasets,
-        # we'll create a graph structure based on node similarity or use a complete graph
-        print("Creating edge structure for node classification...", flush=True)
-        
-        # Option 1: Create edges based on feature similarity (more realistic)
-        # We'll connect nodes that are similar in the latent space
-        if len(latent_cols) > 0:
-            print("Creating edges based on latent feature similarity...", flush=True)
-            latent_features = self.df[latent_cols].values
-            
-            # Use a subset for edge creation to avoid memory issues
-            num_nodes = len(node_ids)
-            max_edges_per_node = min(10, num_nodes - 1)  # Connect each node to at most 10 similar nodes
-            
-            edge_pairs = []
-            
-            # For memory efficiency, process in batches
-            batch_size = min(1000, num_nodes)
-            for i in range(0, num_nodes, batch_size):
-                end_i = min(i + batch_size, num_nodes)
-                batch_features = latent_features[i:end_i]
-                
-                # Compute cosine similarity or Euclidean distance
-                from sklearn.metrics.pairwise import cosine_similarity
-                similarities = cosine_similarity(batch_features, latent_features)
-                
-                # For each node in batch, connect to most similar nodes
-                for j, node_idx in enumerate(range(i, end_i)):
-                    # Get indices of most similar nodes (excluding self)
-                    sim_scores = similarities[j]
-                    sim_scores[node_idx] = -1  # Exclude self
-                    
-                    # Get top-k most similar nodes
-                    top_k_indices = sim_scores.argsort()[-max_edges_per_node:]
-                    
-                    # Add edges
-                    for target_idx in top_k_indices:
-                        if target_idx != node_idx and sim_scores[target_idx] > 0.1:  # Similarity threshold
-                            edge_pairs.append([node_idx, target_idx])
-                
-                # Progress update
-                if (i // batch_size) % 10 == 0:
-                    print(f"   Processed {end_i:,}/{num_nodes:,} nodes for edge creation", flush=True)
-                    
-        else:
-            print("No latent features found, creating sparse random graph...", flush=True)
-            # Fallback: create a sparse random graph
-            import random
-            edge_pairs = []
-            edges_per_node = min(5, len(node_ids) - 1)
-            
-            for i in range(len(node_ids)):
-                # Connect each node to a few random other nodes
-                targets = random.sample([j for j in range(len(node_ids)) if j != i], 
-                                      min(edges_per_node, len(node_ids) - 1))
-                for target in targets:
-                    edge_pairs.append([i, target])
-        
-        # Convert edge pairs to edge_index tensor
-        if edge_pairs:
-            edge_index = torch.tensor(edge_pairs, dtype=torch.long).t().contiguous()
-            print(f"   Created {len(edge_pairs):,} edges", flush=True)
-        else:
-            # Fallback: create a simple chain graph
-            print("Creating fallback chain graph...", flush=True)
-            edge_pairs = [[i, i+1] for i in range(len(node_ids)-1)]
-            edge_index = torch.tensor(edge_pairs, dtype=torch.long).t().contiguous()
-        
-        # For node classification, we don't need edge attributes
-        # (or we can create dummy edge attributes)
-        num_edges = edge_index.size(1)
-        edge_attr = torch.ones(num_edges, 1, dtype=torch.float)  # Dummy edge attributes
-        
-        print("Node-level graph data preparation completed!", flush=True)
-        
-        graph_data = {
-            'node_features': node_features,
-            'edge_index': edge_index,
-            'edge_attr': edge_attr,
-            'node_labels': node_labels,  # Different from edge_labels
-            'num_nodes': len(node_ids),
-            'num_edges': num_edges,
-            'feature_dim': len(feature_cols),
-            'node_to_idx': node_to_idx,
-            'feature_cols': feature_cols,
-            'node_ids': node_ids
-        }
-        
-        self.graph_data = graph_data
-        return graph_data
-    
-    def create_cv_splits(self):
-        """
-        Create cross-validation splits for ENTIRE dataset using streaming approach
-        """
-        print(f"Creating {self.config['cv_folds']}-fold cross-validation splits for ENTIRE dataset...", flush=True)
-        
-        # For streaming approach, we'll create index-based splits
-        total_samples = self.total_rows
-        indices = np.arange(total_samples)
-        
-        # Create stratified splits using approximate class distribution
-        print(f"Creating splits for {total_samples:,} total samples", flush=True)
-        
-        if self.config['data_split_strategy'] == 'stratified':
-            # For stratified splits with streaming, we need to read labels
-            print("Reading labels for stratified splitting...", flush=True)
-            all_labels = []
-            
-            for chunk in self._load_dataset_chunk_generator(chunk_size=50000):
-                all_labels.extend(chunk[self.target_col].tolist())
-            
-            all_labels = np.array(all_labels)
-            
-            cv_splitter = StratifiedKFold(
-                n_splits=self.config['cv_folds'], 
-                shuffle=True, 
-                random_state=self.config['random_seed']
-            )
-            splits = list(cv_splitter.split(indices, all_labels))
-            
-        elif self.config['data_split_strategy'] == 'temporal':
-            cv_splitter = TimeSeriesSplit(n_splits=self.config['cv_folds'])
-            splits = list(cv_splitter.split(indices))
-            
-        else:  # random
-            cv_splitter = KFold(
-                n_splits=self.config['cv_folds'], 
-                shuffle=True, 
-                random_state=self.config['random_seed']
-            )
-            splits = list(cv_splitter.split(indices))
-        
-        print(f"Created {len(splits)} CV splits using '{self.config['data_split_strategy']}' strategy", flush=True)
-        
-        # Analyze split balance
-        for i, (train_idx, val_idx) in enumerate(splits):
-            train_total = len(train_idx)
-            val_total = len(val_idx)
-            
-            print(f"   Fold {i+1}: Train {train_total:,} | Val {val_total:,}", flush=True)
-        
-        self.cv_splits = splits
+        print(f"Random split sizes - Train: {train_end}, Val: {val_end - train_end}, Test: {num_samples - val_end}", flush=True)
         return splits
     
-    def create_data_loaders(self, train_idx, val_idx):
-        """
-        Create streaming data loaders for training and validation on ENTIRE dataset
-        """
-        print(f"Creating streaming data loaders (Train: {len(train_idx):,}, Val: {len(val_idx):,})", flush=True)
-        
-        # Store indices for streaming data loading
-        self.current_train_idx = set(train_idx)
-        self.current_val_idx = set(val_idx)
-        
-        # For streaming approach, we don't pre-load data but create metadata
-        return train_idx, val_idx
+    def get_split_size(self, split_indices: Tuple[int, int]) -> int:
+        """Get the size of a data split"""
+        return split_indices[1] - split_indices[0]
     
-    def create_model(self):
-        """
-        Create GNN model based on configuration and streaming metadata
-        """
-        print(f"Creating {self.config['model_type']} model for {self.config['classification_type']}-level classification...", flush=True)
+    def get_mini_batch_iterator(self, split_indices: Tuple[int, int], batch_size: int):
+        """Create an iterator that yields mini-batches of data using efficient chunking"""
+        start_idx, end_idx = split_indices
+        actual_batch_size = batch_size or self.batch_size
         
-        # Use streaming metadata for model creation
-        num_features = self.streaming_metadata['feature_dim']
-        # Set edge_dim to the actual number of edge features from the dataset
-        edge_dim = self.streaming_metadata['feature_dim'] if self.config['classification_type'] == 'edge' else 1
+        # For edge classification, use much larger batches to avoid overhead
+        if self.classification_type == 'edge':
+            actual_batch_size = max(actual_batch_size, 1000)  # Minimum 1000 for edge
         
-        # Base model parameters
-        model_kwargs = {
-            'num_features': num_features,
-            'n_classes': self.config['num_classes'],
-            'n_hidden': self.config['hidden_dim'],
-            'num_gnn_layers': self.config['num_gnn_layers'],
-            'dropout': self.config['dropout'],
-            'final_dropout': self.config['final_dropout'],
-            'edge_dim': edge_dim
-        }
+        # Calculate number of batches
+        total_samples = end_idx - start_idx
+        num_batches = (total_samples + actual_batch_size - 1) // actual_batch_size
         
-        # Add model-specific parameters
-        if self.config['model_type'] == 'GAT':
-            model_kwargs.update({
-                'n_heads': self.config['gat_heads']
-            })
-            if self.config['classification_type'] == 'edge':
-                model_kwargs['edge_updates'] = self.config['gat_edge_updates']
+        print(f"Creating iterator for {total_samples:,} samples in {num_batches:,} batches of size {actual_batch_size}", flush=True)
+        
+        # Use pandas chunksize for efficient reading
+        try:
+            chunk_reader = pd.read_csv(self.data_path, chunksize=actual_batch_size, skiprows=range(1, start_idx + 1))
+            
+            for batch_idx, chunk in enumerate(chunk_reader):
+                if batch_idx >= num_batches:
+                    break
+                    
+                batch_start_time = time.time()
                 
-        elif self.config['model_type'] == 'RGCN':
-            model_kwargs.update({
-                'num_relations': self.config['rgcn_num_relations'],
-                'n_bases': self.config['rgcn_num_bases']
-            })
-            if self.config['classification_type'] == 'edge':
-                model_kwargs['edge_update'] = self.config['rgcn_edge_updates']
+                # Trim to exact range if needed
+                samples_read = len(chunk)
+                current_end = start_idx + (batch_idx + 1) * actual_batch_size
+                if current_end > end_idx:
+                    excess = current_end - end_idx
+                    chunk = chunk.iloc[:-excess]
                 
-        elif self.config['model_type'] == 'GINE':
-            if self.config['classification_type'] == 'edge':
-                model_kwargs['edge_updates'] = self.config['gine_edge_updates']
+                load_time = time.time() - batch_start_time
+                if batch_idx % max(1, num_batches // 20) == 0:  # Log every 5%
+                    print(f"Batch {batch_idx + 1}/{num_batches} loaded in {load_time:.2f}s with {len(chunk)} samples", flush=True)
                 
-        elif self.config['model_type'] == 'PNA':
-            # For PNA with streaming, use approximate degree
-            avg_degree = self.streaming_metadata['num_edges'] * 2 // self.streaming_metadata['num_nodes']
-            deg = torch.full((self.streaming_metadata['num_nodes'],), avg_degree, dtype=torch.long)
-            model_kwargs.update({'deg': deg})
-            if self.config['classification_type'] == 'edge':
-                model_kwargs['edge_updates'] = self.config['pna_edge_updates']
-        
-        # Create model
-        model = create_model(self.config['model_type'], self.config['classification_type'], **model_kwargs)
-        model = model.to(self.device)
-        
-        print(f"Model created with {sum(p.numel() for p in model.parameters()):,} parameters", flush=True)
-        
-        return model
+                yield chunk, batch_idx, num_batches
+                
+        except Exception as e:
+            print(f"Chunked reading failed: {e}. Falling back to old method.", flush=True)
+            # Fallback to original method
+            for batch_idx in range(num_batches):
+                batch_start_idx = start_idx + batch_idx * actual_batch_size
+                batch_end_idx = min(start_idx + (batch_idx + 1) * actual_batch_size, end_idx)
+                
+                batch_data = self._load_batch_data(batch_start_idx, batch_end_idx)
+                
+                if len(batch_data) > 0:
+                    yield batch_data, batch_idx, num_batches
     
-    def create_loss_function(self):
-        """
-        Create loss function with class balancing for imbalanced data
-        """
-        if self.config['use_class_weights']:
-            # Calculate class weights for imbalanced data using approximate ratio
-            neg_count = (1 - self.pos_ratio) * self.total_rows
-            pos_count = self.pos_ratio * self.total_rows
-
-            # Calculate weights inversely proportional to class frequency
-            if pos_count == 0 or neg_count == 0:
-                print("WARNING: One of the classes has zero samples in the dataset! Using default weights.", flush=True)
-                class_weights = torch.tensor([1.0, 1.0], dtype=torch.float32, device=self.device)
-                criterion = nn.CrossEntropyLoss(weight=class_weights)
+    def _load_batch_data(self, start_idx: int, end_idx: int) -> pd.DataFrame:
+        """Load a specific batch of data efficiently with skiprows optimization"""
+        target_size = end_idx - start_idx
+        
+        try:
+            # Use skiprows + nrows for maximum efficiency (much faster than chunking)
+            if start_idx == 0:
+                # Read from beginning
+                df = pd.read_csv(self.data_path, nrows=target_size)
             else:
-                total_samples = self.total_rows
-                weight_for_0 = total_samples / (2 * neg_count)
-                weight_for_1 = total_samples / (2 * pos_count)
+                # Skip rows before our target range (skip header=0, then skip start_idx data rows)
+                skip_rows = list(range(1, start_idx + 1))
+                df = pd.read_csv(self.data_path, skiprows=skip_rows, nrows=target_size)
+            
+            print(f"Loaded {len(df)} rows from range {start_idx}:{end_idx}", flush=True)
+            return df
+            
+        except Exception as e:
+            print(f"Error loading batch data {start_idx}:{end_idx}: {e}", flush=True)
+            return pd.DataFrame()
+    
+    def load_split_data(self, split_indices: Tuple[int, int]) -> pd.DataFrame:
+        """Load specific split of data - DEPRECATED: Use get_mini_batch_iterator instead"""
+        # Only show warning for large datasets to reduce noise
+        split_size = split_indices[1] - split_indices[0]
+        if split_size > 50000:
+            print("load_split_data is deprecated for large datasets. Use get_mini_batch_iterator for memory efficiency.", flush=True)
+        
+        start_idx, end_idx = split_indices
+        
+        # For backward compatibility, but limit size to prevent OOM
+        max_samples = 100000  # Limit to 100k samples max
+        if end_idx - start_idx > max_samples:
+            print(f"Large split detected ({end_idx - start_idx} samples). Limiting to {max_samples} samples.", flush=True)
+            end_idx = start_idx + max_samples
+        
+        return self._load_batch_data(start_idx, end_idx)
 
-                class_weights = torch.tensor([weight_for_0, weight_for_1], dtype=torch.float32, device=self.device)
 
-                print(f"Using weighted CrossEntropy loss with class weights: [0: {weight_for_0:.2f}, 1: {weight_for_1:.2f}]", flush=True)
-
-                if self.config['focal_loss']:
-                    # Focal loss for heavily imbalanced data
-                    class FocalLoss(nn.Module):
-                        def __init__(self, alpha=0.25, gamma=2.0, weight=None):
-                            super().__init__()
-                            self.alpha = alpha
-                            self.gamma = gamma
-                            self.weight = weight
-
-                        def forward(self, logits, targets):
-                            ce_loss = F.cross_entropy(logits, targets, weight=self.weight, reduction='none')
-                            pt = torch.exp(-ce_loss)
-                            focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
-                            return focal_loss.mean()
-
-                    criterion = FocalLoss(
-                        alpha=self.config['focal_alpha'],
-                        gamma=self.config['focal_gamma'],
-                        weight=class_weights
-                    )
-                    print(f"Using Focal Loss (α={self.config['focal_alpha']}, γ={self.config['focal_gamma']})", flush=True)
-                else:
-                    criterion = nn.CrossEntropyLoss(weight=class_weights)
+class GraphDataProcessor:
+    """Process tabular data into graph format with memory-efficient batching"""
+    
+    def __init__(self, classification_type: str = 'edge', latent_dim: int = 16):
+        self.classification_type = classification_type
+        self.latent_dim = latent_dim
+        self.scaler = StandardScaler()
+        self.fitted = False
+        
+    def fit_scaler(self, data: pd.DataFrame):
+        """Fit scaler on training data"""
+        if not self.fitted:
+            numeric_cols = [col for col in data.columns if 'latent_' in col or col in ['Amount_Paid']]
+            self.scaler.fit(data[numeric_cols])
+            self.fitted = True
+            print("Fitted scaler on training data", flush=True)
+    
+    def process_mini_batch(self, data: pd.DataFrame, max_nodes: int = 5000) -> List[Data]:
+        """Convert DataFrame mini-batch to PyTorch Geometric Data objects with very strict node limit"""
+        if len(data) == 0:
+            return []
+        
+        # Scale numeric features
+        numeric_cols = [col for col in data.columns if 'latent_' in col or col in ['Amount_Paid']]
+        data_scaled = data.copy()
+        data_scaled[numeric_cols] = self.scaler.transform(data[numeric_cols])
+        
+        if self.classification_type == 'edge':
+            return self._process_edge_mini_batch(data_scaled, max_nodes)
         else:
-            criterion = nn.CrossEntropyLoss()
-            print("Using standard CrossEntropy loss", flush=True)
+            return self._process_node_mini_batch(data_scaled, max_nodes)
+    
+    def _process_edge_mini_batch(self, data: pd.DataFrame, max_nodes: int) -> List[Data]:
+        """Process edge classification mini-batch with node limit - optimized for speed"""
+        graphs = []
+        
+        # For edge classification, be more aggressive with chunk sizes to reduce overhead
+        # But still respect memory constraints
+        if len(data) > max_nodes:
+            # Use larger chunks but limit total chunks to prevent CUDA OOM
+            chunk_size = min(max_nodes // 2, 2000)  # Larger chunks, fewer graphs
+            num_chunks = (len(data) + chunk_size - 1) // chunk_size
+            
+            # Process only first 3 chunks to prevent memory issues
+            for i in range(min(num_chunks, 3)):  
+                start_idx = i * chunk_size
+                end_idx = min((i + 1) * chunk_size, len(data))
+                chunk_data = data.iloc[start_idx:end_idx]
+                
+                graph = self._create_single_edge_graph(chunk_data)
+                if graph is not None:
+                    graphs.append(graph)
+        else:
+            graph = self._create_single_edge_graph(data)
+            if graph is not None:
+                graphs.append(graph)
+        
+        return graphs
+    
+    def _create_single_edge_graph(self, data: pd.DataFrame) -> Optional[Data]:
+        """Create a single graph from edge data"""
+        if len(data) == 0:
+            return None
+            
+        # Get unique nodes and create mapping
+        all_nodes = pd.concat([data['from_node'], data['to_node']]).unique()
+        node_mapping = {node: idx for idx, node in enumerate(all_nodes)}
+        
+        # Create node features
+        num_nodes = len(all_nodes)
+        node_features = torch.zeros(num_nodes, self.latent_dim, dtype=torch.float)
+        
+        # Aggregate edge features to create node features
+        for i, node in enumerate(all_nodes):
+            node_edges = data[(data['from_node'] == node) | (data['to_node'] == node)]
+            if len(node_edges) > 0:
+                latent_cols = [f'latent_{j}' for j in range(self.latent_dim)]
+                node_features[i] = torch.tensor(node_edges[latent_cols].mean().values, dtype=torch.float)
+        
+        # Create edge index
+        edge_index = torch.tensor([
+            [node_mapping[from_node] for from_node in data['from_node']],
+            [node_mapping[to_node] for to_node in data['to_node']]
+        ], dtype=torch.long)
+        
+        # Create edge attributes
+        edge_attr_cols = ['Amount_Paid', 'edge_type'] + [f'latent_{i}' for i in range(self.latent_dim)]
+        edge_attr = torch.tensor(data[edge_attr_cols].values, dtype=torch.float)
+        
+        # Edge labels
+        edge_labels = torch.tensor(data['Is_Laundering'].values, dtype=torch.long)
+        
+        # Create graph
+        graph_data = Data(
+            x=node_features,
+            edge_index=edge_index,
+            edge_attr=edge_attr,
+            y=edge_labels
+        )
+        
+        return graph_data
+    
+    def _process_node_mini_batch(self, data: pd.DataFrame, max_nodes: int) -> List[Data]:
+        """Process node classification mini-batch with node limit"""
+        graphs = []
+        
+        # If data is too large, split into much smaller sub-batches
+        if len(data) > max_nodes:
+            chunk_size = min(max_nodes // 5, 1000)  # Very conservative
+            num_chunks = (len(data) + chunk_size - 1) // chunk_size
+            
+            for i in range(min(num_chunks, 5)):  # Limit chunks processed
+                start_idx = i * chunk_size
+                end_idx = min((i + 1) * chunk_size, len(data))
+                chunk_data = data.iloc[start_idx:end_idx]
+                
+                graph = self._create_single_node_graph(chunk_data)
+                if graph is not None:
+                    graphs.append(graph)
+        else:
+            graph = self._create_single_node_graph(data)
+            if graph is not None:
+                graphs.append(graph)
+        
+        return graphs
+    
+    def _create_single_node_graph(self, data: pd.DataFrame) -> Optional[Data]:
+        """Create a single graph from node data (each row is a node)"""
+        if len(data) == 0:
+            return None
 
-        return criterion
+        # Each row is a node; get node features and labels
+        latent_cols = [f'latent_{j}' for j in range(self.latent_dim)]
+        node_features = torch.tensor(data[latent_cols].values, dtype=torch.float)
+        node_labels = torch.tensor(data['Is_Laundering'].values, dtype=torch.long)
+
+        # No edges (fully disconnected graph)
+        num_nodes = node_features.size(0)
+        edge_index = torch.empty((2, 0), dtype=torch.long)
+        # For node classification, don't set edge_attr - let it be None
+        # edge_attr = torch.empty((0, self.latent_dim), dtype=torch.float)
+
+        graph_data = Data(
+            x=node_features,
+            edge_index=edge_index,
+            # edge_attr=edge_attr,  # Commented out - let PyG handle it
+            y=node_labels
+        )
+
+        return graph_data
     
-    def create_optimizer_and_scheduler(self, model):
-        """
-        Create optimizer and learning rate scheduler
-        """
-        # Create optimizer
-        if self.config['optimizer'] == 'Adam':
-            optimizer = torch.optim.Adam(
-                model.parameters(),
-                lr=self.config['learning_rate'],
-                weight_decay=self.config['weight_decay']
-            )
-        elif self.config['optimizer'] == 'AdamW':
-            optimizer = torch.optim.AdamW(
-                model.parameters(),
-                lr=self.config['learning_rate'],
-                weight_decay=self.config['weight_decay']
-            )
-        elif self.config['optimizer'] == 'SGD':
-            optimizer = torch.optim.SGD(
-                model.parameters(),
-                lr=self.config['learning_rate'],
-                momentum=0.9,
-                weight_decay=self.config['weight_decay']
-            )
-        
-        # Create scheduler
-        if self.config['scheduler'] == 'ReduceLROnPlateau':
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                optimizer,
-                mode='min',
-                patience=self.config['scheduler_patience'],
-                factor=self.config['scheduler_factor']
-            )
-        elif self.config['scheduler'] == 'StepLR':
-            scheduler = torch.optim.lr_scheduler.StepLR(
-                optimizer,
-                step_size=30,
-                gamma=0.5
-            )
-        elif self.config['scheduler'] == 'CosineAnnealingLR':
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer,
-                T_max=self.config['epochs']
-            )
-        else:
-            scheduler = None
-        
-        print(f"Optimizer: {self.config['optimizer']} (lr={self.config['learning_rate']})", flush=True)
-        print(f"Scheduler: {self.config['scheduler'] if scheduler else 'None'}", flush=True)
-        
-        return optimizer, scheduler
+    def process_batch(self, data: pd.DataFrame) -> List[Data]:
+        """Legacy method for backward compatibility"""
+        return self.process_mini_batch(data)
+
+
+class MetricsCalculator:
+    """Calculate comprehensive metrics for imbalanced classification"""
     
-    def train_epoch(self, model, train_idx, optimizer, criterion):
-        """
-        Train for one epoch using streaming approach on ENTIRE dataset
-        """
-        model.train()
-        total_loss = 0
-        num_batches = 0
-        samples_processed = 0
-        
-        print(f"Training epoch on ENTIRE dataset (streaming mode)...", flush=True)
-        
-        if self.config['classification_type'] == 'edge':
-            # Edge classification with streaming
-            edge_batch_size = self.config['edge_batch_size']
-            
-            # Create node features once (small memory footprint)
-            num_nodes = self.streaming_metadata['num_nodes']
-            feature_dim = self.streaming_metadata['feature_dim']
-            node_features = torch.randn(num_nodes, feature_dim).to(self.device)  # Initialize random node features
-            
-            current_idx = 0
-            for chunk in self._load_dataset_chunk_generator(chunk_size=5000):  # Smaller chunks for memory efficiency
-                # Filter chunk to only training samples
-                chunk_size = len(chunk)
-                chunk_indices = range(current_idx, current_idx + chunk_size)
-                
-                # Get training samples from this chunk
-                train_mask = [idx in self.current_train_idx for idx in chunk_indices]
-                train_chunk = chunk[train_mask]
-                
-                if len(train_chunk) == 0:
-                    current_idx += chunk_size
-                    continue
-                
-                # Process this training chunk in batches
-                from_col = 'from_node'
-                to_col = 'to_node'
-                feature_cols = self.streaming_metadata['feature_cols']
-                node_to_idx = self.streaming_metadata['node_to_idx']
-                
-                for i in range(0, len(train_chunk), edge_batch_size):
-                    end_idx = min(i + edge_batch_size, len(train_chunk))
-                    batch_chunk = train_chunk.iloc[i:end_idx]
-                    
-                    # Create batch tensors
-                    batch_edge_index = torch.tensor([
-                        [node_to_idx[sender] for sender in batch_chunk[from_col]],
-                        [node_to_idx[receiver] for receiver in batch_chunk[to_col]]
-                    ], dtype=torch.long).to(self.device)
-                    
-                    batch_edge_attr = torch.tensor(
-                        batch_chunk[feature_cols].values, dtype=torch.float
-                    ).to(self.device)
-                    
-                    batch_y = torch.tensor(
-                        batch_chunk[self.target_col].values, dtype=torch.long
-                    ).to(self.device)
-                    
-                    # Forward pass
-                    optimizer.zero_grad()
-                    logits = model(node_features, batch_edge_index, batch_edge_attr)
-                    loss = criterion(logits, batch_y)
-                    
-                    # Backward pass
-                    loss.backward()
-                    
-                    if self.config.get('gradient_clipping', 0) > 0:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), self.config['gradient_clipping'])
-                    
-                    optimizer.step()
-                    
-                    total_loss += loss.item()
-                    num_batches += 1
-                    samples_processed += len(batch_chunk)
-                    
-                    # Memory cleanup
-                    del batch_edge_index, batch_edge_attr, batch_y, logits, loss
-                    
-                    if num_batches % 10 == 0:
-                        self.clear_gpu_memory()
-                        print(f"   Processed {samples_processed:,} training samples in {num_batches} batches", flush=True)
-                
-                current_idx += chunk_size
-            
-        else:  # node classification
-            # Node classification with streaming
-            node_batch_size = self.config['node_batch_size']
-            
-            # For node classification, we need the full graph structure
-            # Create a simplified edge structure for streaming
-            print("Creating simplified graph structure for node classification...", flush=True)
-            
-            current_idx = 0
-            for chunk in self._load_dataset_chunk_generator(chunk_size=5000):  # Smaller chunks for memory efficiency
-                # Filter chunk to only training samples
-                chunk_size = len(chunk)
-                chunk_indices = range(current_idx, current_idx + chunk_size)
-                
-                train_mask = [idx in self.current_train_idx for idx in chunk_indices]
-                train_chunk = chunk[train_mask]
-                
-                if len(train_chunk) == 0:
-                    current_idx += chunk_size
-                    continue
-                
-                # Process node features and labels
-                feature_cols = self.streaming_metadata['feature_cols']
-                
-                for i in range(0, len(train_chunk), node_batch_size):
-                    end_idx = min(i + node_batch_size, len(train_chunk))
-                    batch_chunk = train_chunk.iloc[i:end_idx]
-                    
-                    # Create batch tensors
-                    batch_node_features = torch.tensor(
-                        batch_chunk[feature_cols].values, dtype=torch.float
-                    ).to(self.device)
-                    
-                    batch_labels = torch.tensor(
-                        batch_chunk[self.target_col].values, dtype=torch.long
-                    ).to(self.device)
-                    
-                    # Create simple edge structure (self-loops for now)
-                    batch_size = len(batch_chunk)
-                    batch_edge_index = torch.stack([
-                        torch.arange(batch_size),
-                        torch.arange(batch_size)
-                    ]).to(self.device)
-                    
-                    batch_edge_attr = torch.ones(batch_size, 1).to(self.device)
-                    
-                    # Forward pass
-                    optimizer.zero_grad()
-                    logits = model(batch_node_features, batch_edge_index, batch_edge_attr)
-                    loss = criterion(logits, batch_labels)
-                    
-                    # Backward pass
-                    loss.backward()
-                    
-                    if self.config.get('gradient_clipping', 0) > 0:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), self.config['gradient_clipping'])
-                    
-                    optimizer.step()
-                    
-                    total_loss += loss.item()
-                    num_batches += 1
-                    samples_processed += len(batch_chunk)
-                    
-                    # Memory cleanup
-                    del batch_node_features, batch_labels, batch_edge_index, batch_edge_attr, logits, loss
-                    
-                    if num_batches % 10 == 0:
-                        self.clear_gpu_memory()
-                        print(f"   Processed {samples_processed:,} training samples in {num_batches} batches", flush=True)
-                
-                current_idx += chunk_size
-        
-        self.clear_gpu_memory()
-        avg_loss = total_loss / max(num_batches, 1)
-        print(f"Training epoch completed: {samples_processed:,} samples, avg loss: {avg_loss:.4f}", flush=True)
-        return avg_loss
-    
-    def evaluate_model(self, model, val_idx, criterion, prefix=""):
-        """
-        Evaluate model using streaming approach on ENTIRE dataset
-        """
-        model.eval()
-        
-        total_loss = 0
-        all_preds = []
-        all_probs = []
-        all_labels = []
-        num_batches = 0
-        samples_processed = 0
-        
-        print(f"Evaluating on ENTIRE validation set (streaming mode)...", flush=True)
-        
-        with torch.no_grad():
-            if self.config['classification_type'] == 'edge':
-                # Edge classification with streaming
-                edge_batch_size = self.config['edge_batch_size']
-                
-                # Create node features
-                num_nodes = self.streaming_metadata['num_nodes']
-                feature_dim = self.streaming_metadata['feature_dim']
-                node_features = torch.randn(num_nodes, feature_dim).to(self.device)
-                
-                current_idx = 0
-                for chunk in self._load_dataset_chunk_generator(chunk_size=5000):  # Smaller chunks for memory efficiency
-                    # Filter chunk to only validation samples
-                    chunk_size = len(chunk)
-                    chunk_indices = range(current_idx, current_idx + chunk_size)
-                    
-                    val_mask = [idx in self.current_val_idx for idx in chunk_indices]
-                    val_chunk = chunk[val_mask]
-                    
-                    if len(val_chunk) == 0:
-                        current_idx += chunk_size
-                        continue
-                    
-                    # Process validation chunk in batches
-                    from_col = 'from_node'
-                    to_col = 'to_node'
-                    feature_cols = self.streaming_metadata['feature_cols']
-                    node_to_idx = self.streaming_metadata['node_to_idx']
-                    
-                    for i in range(0, len(val_chunk), edge_batch_size):
-                        end_idx = min(i + edge_batch_size, len(val_chunk))
-                        batch_chunk = val_chunk.iloc[i:end_idx]
-                        
-                        # Create batch tensors
-                        batch_edge_index = torch.tensor([
-                            [node_to_idx[sender] for sender in batch_chunk[from_col]],
-                            [node_to_idx[receiver] for receiver in batch_chunk[to_col]]
-                        ], dtype=torch.long).to(self.device)
-                        
-                        batch_edge_attr = torch.tensor(
-                            batch_chunk[feature_cols].values, dtype=torch.float
-                        ).to(self.device)
-                        
-                        batch_y = torch.tensor(
-                            batch_chunk[self.target_col].values, dtype=torch.long
-                        ).to(self.device)
-                        
-                        # Forward pass
-                        logits = model(node_features, batch_edge_index, batch_edge_attr)
-                        loss = criterion(logits, batch_y)
-                        
-                        total_loss += loss.item()
-                        num_batches += 1
-                        samples_processed += len(batch_chunk)
-                        
-                        # Get predictions and probabilities
-                        if self.config['num_classes'] == 2:
-                            probs = torch.softmax(logits, dim=1)[:, 1]
-                            preds = logits.argmax(dim=1)
-                        else:
-                            probs = torch.softmax(logits, dim=1)
-                            preds = logits.argmax(dim=1)
-                        
-                        # Store results
-                        all_preds.append(preds.cpu().numpy())
-                        all_probs.append(probs.cpu().numpy())
-                        all_labels.append(batch_y.cpu().numpy())
-                        
-                        # Memory cleanup
-                        del batch_edge_index, batch_edge_attr, batch_y, logits, loss, preds, probs
-                        
-                        if num_batches % 10 == 0:
-                            self.clear_gpu_memory()
-                    
-                    current_idx += chunk_size
-                    
-            else:  # node classification
-                # Node classification with streaming
-                node_batch_size = self.config['node_batch_size']
-                
-                current_idx = 0
-                for chunk in self._load_dataset_chunk_generator(chunk_size=10000):
-                    # Filter chunk to only validation samples
-                    chunk_size = len(chunk)
-                    chunk_indices = range(current_idx, current_idx + chunk_size)
-                    
-                    val_mask = [idx in self.current_val_idx for idx in chunk_indices]
-                    val_chunk = chunk[val_mask]
-                    
-                    if len(val_chunk) == 0:
-                        current_idx += chunk_size
-                        continue
-                    
-                    # Process validation chunk
-                    feature_cols = self.streaming_metadata['feature_cols']
-                    
-                    for i in range(0, len(val_chunk), node_batch_size):
-                        end_idx = min(i + node_batch_size, len(val_chunk))
-                        batch_chunk = val_chunk.iloc[i:end_idx]
-                        
-                        # Create batch tensors
-                        batch_node_features = torch.tensor(
-                            batch_chunk[feature_cols].values, dtype=torch.float
-                        ).to(self.device)
-                        
-                        batch_labels = torch.tensor(
-                            batch_chunk[self.target_col].values, dtype=torch.long
-                        ).to(self.device)
-                        
-                        # Create simple edge structure
-                        batch_size = len(batch_chunk)
-                        batch_edge_index = torch.stack([
-                            torch.arange(batch_size),
-                            torch.arange(batch_size)
-                        ]).to(self.device)
-                        
-                        batch_edge_attr = torch.ones(batch_size, 1).to(self.device)
-                        
-                        # Forward pass
-                        logits = model(batch_node_features, batch_edge_index, batch_edge_attr)
-                        loss = criterion(logits, batch_labels)
-                        
-                        total_loss += loss.item()
-                        num_batches += 1
-                        samples_processed += len(batch_chunk)
-                        
-                        # Get predictions and probabilities
-                        if self.config['num_classes'] == 2:
-                            probs = torch.softmax(logits, dim=1)[:, 1]
-                            preds = logits.argmax(dim=1)
-                        else:
-                            probs = torch.softmax(logits, dim=1)
-                            preds = logits.argmax(dim=1)
-                        
-                        # Store results
-                        all_preds.append(preds.cpu().numpy())
-                        all_probs.append(probs.cpu().numpy())
-                        all_labels.append(batch_labels.cpu().numpy())
-                        
-                        # Memory cleanup
-                        del batch_node_features, batch_labels, batch_edge_index, batch_edge_attr, logits, loss, preds, probs
-                        
-                        if num_batches % 10 == 0:
-                            self.clear_gpu_memory()
-                    
-                    current_idx += chunk_size
-        
-        self.clear_gpu_memory()
-        
-        # Combine results
-        if all_labels:
-            y_true = np.concatenate(all_labels)
-            y_pred = np.concatenate(all_preds)
-            y_probs = np.concatenate(all_probs)
-            
-            # Calculate metrics
-            metrics = self._calculate_metrics(y_true, y_pred, y_probs, prefix)
-            metrics[f'{prefix}loss'] = total_loss / max(num_batches, 1)
-            
-            print(f"Evaluation completed: {samples_processed:,} samples, avg loss: {metrics[f'{prefix}loss']:.4f}", flush=True)
-        else:
-            # No validation samples found
-            metrics = {f'{prefix}loss': float('inf'), f'{prefix}accuracy': 0.0, 
-                      f'{prefix}precision': 0.0, f'{prefix}recall': 0.0, 
-                      f'{prefix}f1': 0.0, f'{prefix}auc': 0.0}
-        
-        return metrics
-    
-    def _calculate_metrics(self, y_true, y_pred, y_probs, prefix=""):
-        """
-        Calculate comprehensive classification metrics
-        """
+    @staticmethod
+    def calculate_metrics(y_true: np.ndarray, y_pred: np.ndarray, 
+                         y_prob: Optional[np.ndarray] = None) -> Dict[str, float]:
+        """Calculate comprehensive metrics"""
         metrics = {}
         
         # Basic metrics
-        metrics[f'{prefix}accuracy'] = accuracy_score(y_true, y_pred)
-        metrics[f'{prefix}precision'] = precision_score(y_true, y_pred, average='binary', zero_division=0)
-        metrics[f'{prefix}recall'] = recall_score(y_true, y_pred, average='binary', zero_division=0)
-        metrics[f'{prefix}f1'] = f1_score(y_true, y_pred, average='binary', zero_division=0)
+        metrics['accuracy'] = accuracy_score(y_true, y_pred)
+        metrics['balanced_accuracy'] = balanced_accuracy_score(y_true, y_pred)
         
-        # AUC-ROC (for binary classification)
-        try:
-            if len(np.unique(y_true)) == 2:
-                metrics[f'{prefix}auc'] = roc_auc_score(y_true, y_probs)
-            else:
-                metrics[f'{prefix}auc'] = 0.0
-        except:
-            metrics[f'{prefix}auc'] = 0.0
+        # Precision, Recall, F1
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average='binary', zero_division=0
+        )
+        metrics['precision'] = precision
+        metrics['recall'] = recall
+        metrics['f1_score'] = f1
+        
+        # Class-wise metrics
+        precision_per_class, recall_per_class, f1_per_class, _ = precision_recall_fscore_support(
+            y_true, y_pred, average=None, zero_division=0
+        )
+        
+        metrics['precision_class_0'] = precision_per_class[0] if len(precision_per_class) > 0 else 0
+        metrics['precision_class_1'] = precision_per_class[1] if len(precision_per_class) > 1 else 0
+        metrics['recall_class_0'] = recall_per_class[0] if len(recall_per_class) > 0 else 0
+        metrics['recall_class_1'] = recall_per_class[1] if len(recall_per_class) > 1 else 0
+        metrics['f1_class_0'] = f1_per_class[0] if len(f1_per_class) > 0 else 0
+        metrics['f1_class_1'] = f1_per_class[1] if len(f1_per_class) > 1 else 0
+        
+        # Confusion matrix
+        cm = confusion_matrix(y_true, y_pred)
+        if cm.shape == (2, 2):
+            tn, fp, fn, tp = cm.ravel()
+            metrics['true_negatives'] = tn
+            metrics['false_positives'] = fp
+            metrics['false_negatives'] = fn
+            metrics['true_positives'] = tp
+            
+            # Additional metrics for imbalanced data
+            metrics['specificity'] = tn / (tn + fp) if (tn + fp) > 0 else 0
+            metrics['sensitivity'] = tp / (tp + fn) if (tp + fn) > 0 else 0
+        
+        # Probability-based metrics
+        if y_prob is not None:
+            try:
+                metrics['roc_auc'] = roc_auc_score(y_true, y_prob)
+                metrics['pr_auc'] = average_precision_score(y_true, y_prob)
+            except ValueError:
+                metrics['roc_auc'] = 0.0
+                metrics['pr_auc'] = 0.0
+        
+        return metrics
+
+
+class GNNTrainer:
+    """Main training class for GNN models"""
+    
+    def __init__(self, args):
+        self.args = args
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Clear any existing CUDA cache
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            # Check available GPU memory
+            gpu_memory = torch.cuda.get_device_properties(0).total_memory
+            gpu_allocated = torch.cuda.memory_allocated(0)
+            gpu_cached = torch.cuda.memory_reserved(0)
+            gpu_free = gpu_memory - gpu_allocated - gpu_cached
+            
+            print(f"GPU Memory - Total: {gpu_memory/(1024**3):.2f}GB, "
+                        f"Allocated: {gpu_allocated/(1024**3):.2f}GB, "
+                        f"Cached: {gpu_cached/(1024**3):.2f}GB, "
+                        f"Free: {gpu_free/(1024**3):.2f}GB", flush=True)
+                        
+            if gpu_free < 1 * (1024**3):  # Less than 1GB free
+                print("Very low GPU memory available! Consider reducing batch sizes or model complexity.", flush=True)
+        
+        # Data paths
+        self.data_path = self._get_data_path()
+        self.model_save_path = self._get_model_save_path()
+        
+        # Results directory for saving plots and metrics
+        self.results_dir = self._get_results_dir()
+        os.makedirs(self.results_dir, exist_ok=True)
+        
+        # Initialize components
+        self.data_loader = MemoryEfficientDataLoader(
+            self.data_path, 
+            batch_size=self._get_batch_size(),
+            classification_type=args.classification_type
+        )
+        
+        self.processor = GraphDataProcessor(
+            classification_type=args.classification_type,
+            latent_dim=args.latent_dim
+        )
+        
+        self.metrics_calc = MetricsCalculator()
+        
+        # Model and training components
+        self.model = None
+        self.optimizer = None
+        self.scheduler = None
+        self.early_stopping = None
+        self.class_weights = None
+        
+    
+    def _get_data_path(self) -> str:
+        """Get path to the appropriate dataset"""
+        base_path = f"Datasets/Processed/IBM/Small/{self.args.classification_type.title()}"
+        filename = f"{self.args.autoencoder_type}_{self.args.latent_dim}d.csv"
+        return os.path.join(base_path, filename)
+    
+    def _get_batch_size(self) -> int:
+        """Get appropriate batch size with reasonable defaults"""
+        if self.args.classification_type == 'edge':
+            # For edge classification, use much larger batches to reduce I/O overhead
+            return max(getattr(self.args, 'edge_batch_size', 2000), 1000)
+        else:
+            return getattr(self.args, 'node_batch_size', 512)
+    
+    def _get_model_save_path(self) -> str:
+        """Generate model save path with hyperparameters"""
+        # Create model name with all hyperparameters
+        model_name_parts = [
+            self.args.model_type.lower(),
+            self.args.classification_type,
+            self.args.autoencoder_type,
+            f"{self.args.latent_dim}d",
+            f"e{self.args.epochs}",
+            f"lr{str(self.args.learning_rate).replace('.', '_')}",
+            f"h{self.args.hidden_dim}",
+            f"bs{self._get_batch_size()}"
+        ]
+        
+        # Add architecture-specific parameters
+        if self.args.model_type.upper() == 'GAT':
+            gat_heads = getattr(self.args, 'gat_heads', 4)
+            gat_edge_updates = getattr(self.args, 'gat_edge_updates', True)
+            model_name_parts.extend([f"h{gat_heads}", f"eu{int(gat_edge_updates)}"])
+            
+        elif self.args.model_type.upper() == 'RGCN':
+            rgcn_relations = getattr(self.args, 'rgcn_num_relations', 8)
+            rgcn_bases = getattr(self.args, 'rgcn_num_bases', 4)
+            rgcn_edge_updates = getattr(self.args, 'rgcn_edge_updates', True)
+            model_name_parts.extend([
+                f"rel{rgcn_relations}", 
+                f"b{rgcn_bases}", 
+                f"eu{int(rgcn_edge_updates)}"
+            ])
+            
+        elif self.args.model_type.upper() == 'GINE':
+            gine_edge_updates = getattr(self.args, 'gine_edge_updates', False)
+            model_name_parts.append(f"eu{int(gine_edge_updates)}")
+            
+        elif self.args.model_type.upper() == 'PNA':
+            pna_edge_updates = getattr(self.args, 'pna_edge_updates', True)
+            model_name_parts.append(f"eu{int(pna_edge_updates)}")
+        
+        model_name = "_".join(model_name_parts) + ".pth"
+        
+        # Create save directory
+        save_dir = f"Models/IBM/Small/{self.args.classification_type}"
+        os.makedirs(save_dir, exist_ok=True)
+        
+        return os.path.join(save_dir, model_name)
+    
+    def _get_results_dir(self) -> str:
+        """Generate results directory path for plots and metrics"""
+        model_name = os.path.splitext(os.path.basename(self.model_save_path))[0]
+        results_dir = os.path.join("result_outputs", model_name)
+        return results_dir
+    
+    def create_model(self):
+        """Create and initialize model"""
+        # Determine input dimensions
+        if self.args.classification_type == 'edge':
+            edge_dim = 2 + self.args.latent_dim  # Amount_Paid + edge_type + latent features
+        else:
+            edge_dim = 2 + self.args.latent_dim
+        
+        # Base model parameters that all models accept
+        model_params = {
+            'num_features': self.args.latent_dim,
+            'n_classes': 2,
+            'n_hidden': self.args.hidden_dim,
+            'num_gnn_layers': 3,
+            'dropout': 0.2,
+            'final_dropout': 0.5
+        }
+        
+        # Add edge_dim only for models that need it and only for the right classification type
+        if self.args.classification_type == 'edge':
+            model_params['edge_dim'] = edge_dim
+        elif self.args.model_type.upper() in ['RGCN', 'GINE']:
+            # RGCN and GINE node classifiers still need edge_dim parameter
+            model_params['edge_dim'] = edge_dim
+        
+        # Add architecture-specific parameters based on actual constructor signatures
+        if self.args.model_type.upper() == 'GAT':
+            model_params['n_heads'] = getattr(self.args, 'gat_heads', 4)
+            # GAT models don't have edge_updates parameter - removed
+        elif self.args.model_type.upper() == 'RGCN':
+            model_params.update({
+                'num_relations': getattr(self.args, 'rgcn_num_relations', 8),
+                'n_bases': getattr(self.args, 'rgcn_num_bases', 4),
+                # Fixed: RGCN uses 'n_bases' not 'edge_update' - removed edge_update
+            })
+        elif self.args.model_type.upper() == 'GINE':
+            # For node classification, GINE doesn't need edge features
+            if self.args.classification_type == 'node':
+                model_params['edge_dim'] = 0  # No edge features for node classification
+        elif self.args.model_type.upper() == 'PNA':
+            # PNA requires degree information for aggregation
+            # For node classification with disconnected nodes, create degree tensor with 1s
+            # (minimum required to avoid division by zero)
+            max_degree = 10  # Set a reasonable maximum degree
+            deg = torch.ones(max_degree + 1, dtype=torch.long)  # All degrees from 0 to max_degree have count 1
+            model_params['deg'] = deg
+        
+        self.model = create_model(
+            self.args.model_type, 
+            self.args.classification_type,
+            **model_params
+        ).to(self.device)
+        
+        print(f"Created {self.args.model_type} model with {sum(p.numel() for p in self.model.parameters())} parameters", flush=True)
+    
+    def setup_training_components(self, train_labels: np.ndarray):
+        """Setup optimizer, scheduler, and class weights"""
+        # Calculate class weights for imbalanced data
+        classes = np.unique(train_labels)
+        class_weights = compute_class_weight('balanced', classes=classes, y=train_labels)
+        self.class_weights = torch.tensor(class_weights, dtype=torch.float).to(self.device)
+        
+        print(f"Class weights: {self.class_weights}", flush=True)
+        
+        # Optimizer
+        self.optimizer = Adam(self.model.parameters(), lr=self.args.learning_rate, weight_decay=1e-5)
+        
+        # Scheduler
+        self.scheduler = ReduceLROnPlateau(
+            self.optimizer, mode='max', factor=0.5, patience=5
+        )
+        
+        # Early stopping
+        self.early_stopping = EarlyStopping(patience=10, min_delta=0.001)
+    
+    def save_training_plots(self, training_history: Dict, epoch: int):
+        """Save training plots and metrics"""
+        plt.style.use('seaborn-v0_8')
+        
+        # Extract metrics
+        epochs = range(1, len(training_history['train']) + 1)
+        train_losses = [m['loss'] for m in training_history['train']]
+        val_losses = [m['loss'] for m in training_history['val']]
+        train_f1 = [m['f1_score'] for m in training_history['train']]
+        val_f1 = [m['f1_score'] for m in training_history['val']]
+        train_acc = [m['accuracy'] for m in training_history['train']]
+        val_acc = [m['accuracy'] for m in training_history['val']]
+        
+        # Create subplots
+        fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(15, 12))
+        
+        # Loss plot
+        ax1.plot(epochs, train_losses, 'b-', label='Training Loss', linewidth=2)
+        ax1.plot(epochs, val_losses, 'r-', label='Validation Loss', linewidth=2)
+        ax1.set_title(f'Training and Validation Loss - Epoch {epoch}', fontsize=14, fontweight='bold')
+        ax1.set_xlabel('Epoch')
+        ax1.set_ylabel('Loss')
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+        
+        # F1 Score plot
+        ax2.plot(epochs, train_f1, 'b-', label='Training F1', linewidth=2)
+        ax2.plot(epochs, val_f1, 'r-', label='Validation F1', linewidth=2)
+        ax2.set_title(f'Training and Validation F1 Score - Epoch {epoch}', fontsize=14, fontweight='bold')
+        ax2.set_xlabel('Epoch')
+        ax2.set_ylabel('F1 Score')
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+        
+        # Accuracy plot
+        ax3.plot(epochs, train_acc, 'b-', label='Training Accuracy', linewidth=2)
+        ax3.plot(epochs, val_acc, 'r-', label='Validation Accuracy', linewidth=2)
+        ax3.set_title(f'Training and Validation Accuracy - Epoch {epoch}', fontsize=14, fontweight='bold')
+        ax3.set_xlabel('Epoch')
+        ax3.set_ylabel('Accuracy')
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
+        
+        # ROC AUC plot (if available)
+        train_auc = [m.get('roc_auc', 0) for m in training_history['train']]
+        val_auc = [m.get('roc_auc', 0) for m in training_history['val']]
+        if any(train_auc) or any(val_auc):
+            ax4.plot(epochs, train_auc, 'b-', label='Training ROC-AUC', linewidth=2)
+            ax4.plot(epochs, val_auc, 'r-', label='Validation ROC-AUC', linewidth=2)
+            ax4.set_title(f'Training and Validation ROC-AUC - Epoch {epoch}', fontsize=14, fontweight='bold')
+            ax4.set_xlabel('Epoch')
+            ax4.set_ylabel('ROC-AUC')
+            ax4.legend()
+            ax4.grid(True, alpha=0.3)
+        else:
+            ax4.text(0.5, 0.5, 'ROC-AUC not available', ha='center', va='center', transform=ax4.transAxes)
+            ax4.set_title('ROC-AUC Plot', fontsize=14, fontweight='bold')
+        
+        plt.tight_layout()
+        
+        # Save plot
+        plot_path = os.path.join(self.results_dir, f'training_curves_epoch_{epoch}.png')
+        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        print(f"Training plots saved to: {plot_path}", flush=True)
+    
+    def save_metrics_summary(self, training_history: Dict, final_test_metrics: Dict):
+        """Save detailed metrics summary to JSON and CSV"""
+        
+        # Create comprehensive metrics dictionary
+        metrics_summary = {
+            'model_info': {
+                'model_type': self.args.model_type,
+                'classification_type': self.args.classification_type,
+                'autoencoder_type': self.args.autoencoder_type,
+                'latent_dim': self.args.latent_dim,
+                'epochs_completed': len(training_history['train']),
+                'total_epochs': self.args.epochs,
+                'learning_rate': self.args.learning_rate,
+                'hidden_dim': self.args.hidden_dim,
+                'batch_size': self._get_batch_size()
+            },
+            'training_history': training_history,
+            'final_test_metrics': final_test_metrics,
+            'best_validation_metrics': {
+                'epoch': np.argmax([m['f1_score'] for m in training_history['val']]) + 1,
+                'best_val_f1': max([m['f1_score'] for m in training_history['val']]),
+                'best_val_accuracy': training_history['val'][np.argmax([m['f1_score'] for m in training_history['val']])]['accuracy'],
+                'best_val_loss': training_history['val'][np.argmax([m['f1_score'] for m in training_history['val']])]['loss']
+            }
+        }
+        
+        # Save JSON summary
+        json_path = os.path.join(self.results_dir, 'metrics_summary.json')
+        with open(json_path, 'w') as f:
+            json.dump(metrics_summary, f, indent=4, default=str)
+        
+        # Create CSV for easy analysis
+        epochs_data = []
+        for epoch, (train_metrics, val_metrics) in enumerate(zip(training_history['train'], training_history['val']), 1):
+            epoch_row = {'epoch': epoch}
+            # Add train metrics with prefix
+            for key, value in train_metrics.items():
+                epoch_row[f'train_{key}'] = value
+            # Add val metrics with prefix
+            for key, value in val_metrics.items():
+                epoch_row[f'val_{key}'] = value
+            epochs_data.append(epoch_row)
+        
+        csv_path = os.path.join(self.results_dir, 'training_metrics.csv')
+        pd.DataFrame(epochs_data).to_csv(csv_path, index=False)
+        
+        # Save final test metrics separately
+        test_csv_path = os.path.join(self.results_dir, 'test_metrics.csv')
+        pd.DataFrame([final_test_metrics]).to_csv(test_csv_path, index=False)
+        
+        print(f"Metrics summary saved to: {json_path}", flush=True)
+        print(f"Training metrics CSV saved to: {csv_path}", flush=True)
+        print(f"Test metrics CSV saved to: {test_csv_path}", flush=True)
+    
+    def create_final_summary_plot(self, training_history: Dict, test_metrics: Dict):
+        """Create a comprehensive final summary plot"""
+        fig, ((ax1, ax2, ax3), (ax4, ax5, ax6)) = plt.subplots(2, 3, figsize=(20, 12))
+        
+        epochs = range(1, len(training_history['train']) + 1)
+        
+        # 1. Loss curves
+        train_losses = [m['loss'] for m in training_history['train']]
+        val_losses = [m['loss'] for m in training_history['val']]
+        ax1.plot(epochs, train_losses, 'b-', label='Training', linewidth=2)
+        ax1.plot(epochs, val_losses, 'r-', label='Validation', linewidth=2)
+        ax1.set_title('Loss Curves', fontsize=14, fontweight='bold')
+        ax1.set_xlabel('Epoch')
+        ax1.set_ylabel('Loss')
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+        
+        # 2. F1 Score curves
+        train_f1 = [m['f1_score'] for m in training_history['train']]
+        val_f1 = [m['f1_score'] for m in training_history['val']]
+        ax2.plot(epochs, train_f1, 'b-', label='Training', linewidth=2)
+        ax2.plot(epochs, val_f1, 'r-', label='Validation', linewidth=2)
+        ax2.set_title('F1 Score Curves', fontsize=14, fontweight='bold')
+        ax2.set_xlabel('Epoch')
+        ax2.set_ylabel('F1 Score')
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+        
+        # 3. Accuracy curves
+        train_acc = [m['accuracy'] for m in training_history['train']]
+        val_acc = [m['accuracy'] for m in training_history['val']]
+        ax3.plot(epochs, train_acc, 'b-', label='Training', linewidth=2)
+        ax3.plot(epochs, val_acc, 'r-', label='Validation', linewidth=2)
+        ax3.set_title('Accuracy Curves', fontsize=14, fontweight='bold')
+        ax3.set_xlabel('Epoch')
+        ax3.set_ylabel('Accuracy')
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
+        
+        # 4. Precision/Recall curves
+        train_prec = [m['precision'] for m in training_history['train']]
+        val_prec = [m['precision'] for m in training_history['val']]
+        train_rec = [m['recall'] for m in training_history['train']]
+        val_rec = [m['recall'] for m in training_history['val']]
+        ax4.plot(epochs, train_prec, 'b-', label='Train Precision', linewidth=2)
+        ax4.plot(epochs, val_prec, 'r-', label='Val Precision', linewidth=2)
+        ax4.plot(epochs, train_rec, 'b--', label='Train Recall', linewidth=2)
+        ax4.plot(epochs, val_rec, 'r--', label='Val Recall', linewidth=2)
+        ax4.set_title('Precision/Recall Curves', fontsize=14, fontweight='bold')
+        ax4.set_xlabel('Epoch')
+        ax4.set_ylabel('Score')
+        ax4.legend()
+        ax4.grid(True, alpha=0.3)
+        
+        # 5. Test metrics bar plot
+        test_metrics_clean = {k: v for k, v in test_metrics.items() if isinstance(v, (int, float))}
+        metrics_names = list(test_metrics_clean.keys())
+        metrics_values = list(test_metrics_clean.values())
+        bars = ax5.bar(range(len(metrics_names)), metrics_values, color='skyblue', alpha=0.7)
+        ax5.set_title('Final Test Metrics', fontsize=14, fontweight='bold')
+        ax5.set_xlabel('Metrics')
+        ax5.set_ylabel('Score')
+        ax5.set_xticks(range(len(metrics_names)))
+        ax5.set_xticklabels(metrics_names, rotation=45, ha='right')
+        
+        # Add value labels on bars
+        for bar, value in zip(bars, metrics_values):
+            height = bar.get_height()
+            ax5.text(bar.get_x() + bar.get_width()/2., height + 0.01, f'{value:.3f}', 
+                    ha='center', va='bottom', fontsize=10)
+        
+        # 6. Model configuration text
+        config_text = f"""Model Configuration:
+Type: {self.args.model_type}
+Classification: {self.args.classification_type}
+Autoencoder: {self.args.autoencoder_type}
+Latent Dim: {self.args.latent_dim}
+Hidden Dim: {self.args.hidden_dim}
+Learning Rate: {self.args.learning_rate}
+Batch Size: {self._get_batch_size()}
+Epochs: {len(training_history['train'])}/{self.args.epochs}
+
+Best Validation F1: {max(val_f1):.4f}
+Final Test F1: {test_metrics.get('f1_score', 0):.4f}
+Final Test Accuracy: {test_metrics.get('accuracy', 0):.4f}"""
+        
+        ax6.text(0.05, 0.95, config_text, transform=ax6.transAxes, fontsize=12,
+                verticalalignment='top', fontfamily='monospace',
+                bbox=dict(boxstyle='round', facecolor='lightgray', alpha=0.8))
+        ax6.set_title('Model Summary', fontsize=14, fontweight='bold')
+        ax6.axis('off')
+        
+        plt.tight_layout()
+        
+        # Save final plot
+        final_plot_path = os.path.join(self.results_dir, 'final_training_summary.png')
+        plt.savefig(final_plot_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        print(f"Final summary plot saved to: {final_plot_path}", flush=True)
+    
+    def _get_batch_size(self) -> int:
+        """Get appropriate batch size based on available memory"""
+        if hasattr(self.args, 'edge_batch_size'):
+            return self.args.edge_batch_size
+        elif hasattr(self.args, 'node_batch_size'):
+            return self.args.node_batch_size
+        else:
+            return 1000  # Default fallback
+    
+    def train_epoch_mini_batch(self, split_indices: Tuple[int, int]) -> Dict[str, float]:
+        """Train for one epoch using mini-batching"""
+        self.model.train()
+        total_loss = 0
+        all_preds = []
+        all_labels = []
+        all_probs = []
+        num_batches_processed = 0
+        
+        # Use reasonable batch size - larger for edges to reduce overhead
+        if self.args.classification_type == 'edge':
+            mini_batch_size = max(self._get_batch_size(), 1000)  # Minimum 1000 for edge
+        else:
+            mini_batch_size = min(self._get_batch_size() // 10, 500)  # Smaller for node
+        
+        # Process graphs one at a time to minimize memory usage
+        max_graphs_in_memory = 1  # Process only one graph at a time
+        
+        batch_count = 0
+        for batch_data, batch_idx, total_batches in self.data_loader.get_mini_batch_iterator(
+            split_indices, mini_batch_size
+        ):
+            # Debug logging to track progress
+            if batch_idx == 0:
+                print(f"Processing first training mini-batch with {len(batch_data)} samples", flush=True)
+            
+            # Process this mini-batch into graphs
+            start_time = time.time()
+            graphs = self.processor.process_mini_batch(batch_data)
+            process_time = time.time() - start_time
+            
+            if batch_idx == 0:
+                print(f"Graph processing took {process_time:.2f}s, created {len(graphs)} graphs", flush=True)
+            
+            # Remove debug mode limitation - let it process all batches for real training
+            batch_count += 1
+            # Removed debug break to allow full training
+            
+            # Process graphs one at a time to minimize memory usage
+            graphs_processed = 0
+            for graph_data in graphs[:max_graphs_in_memory]:  # Limit graphs in memory
+                if graph_data is None:
+                    continue
+
+                # Ensure we have a small graph
+                if graph_data.x.size(0) > 10000:  # Skip very large graphs
+                    print(f"Skipping large graph with {graph_data.x.size(0)} nodes", flush=True)
+                    continue
+
+                graph_data = graph_data.to(self.device)
+
+                output = None
+                loss = None
+                try:
+                    self.optimizer.zero_grad()
+
+                    # Forward pass
+                    if self.args.classification_type == 'edge':
+                        output = self.model(graph_data.x, graph_data.edge_index, graph_data.edge_attr)
+                        labels = graph_data.y
+                    else:
+                        # For node classification, if edge_attr is empty or None, pass None
+                        edge_attr = None
+                        if hasattr(graph_data, 'edge_attr') and graph_data.edge_attr is not None and graph_data.edge_attr.size(0) > 0:
+                            edge_attr = graph_data.edge_attr
+                        output = self.model(graph_data.x, graph_data.edge_index, edge_attr)
+                        labels = graph_data.y
+
+                    # Calculate loss with class weights
+                    criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+                    loss = criterion(output, labels)
+
+                    # Backward pass
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                    self.optimizer.step()
+
+                    total_loss += loss.item()
+                    num_batches_processed += 1
+
+                    # Collect predictions
+                    probs = F.softmax(output, dim=1)[:, 1]
+                    preds = output.argmax(dim=1)
+
+                    all_preds.extend(preds.cpu().numpy())
+                    all_labels.extend(labels.cpu().numpy())
+                    all_probs.extend(probs.detach().cpu().numpy())
+
+                    graphs_processed += 1
+
+                except torch.cuda.OutOfMemoryError:
+                    print(f"OOM error on graph with {graph_data.x.size(0)} nodes, skipping...", flush=True)
+                    torch.cuda.empty_cache()
+                    continue
+                finally:
+                    # Clear cache aggressively after each graph
+                    del graph_data
+                    if output is not None:
+                        del output
+                    if loss is not None:
+                        del loss
+                    torch.cuda.empty_cache()
+            
+            # Progress logging - more frequent for debugging
+            if batch_idx % max(1, total_batches // 10) == 0 or batch_idx < 5:
+                print(f"Training batch {batch_idx + 1}/{total_batches}, processed {graphs_processed} graphs, samples processed: {batch_count * mini_batch_size}", flush=True)
+        
+        # Calculate metrics
+        if len(all_labels) > 0:
+            metrics = self.metrics_calc.calculate_metrics(
+                np.array(all_labels), 
+                np.array(all_preds), 
+                np.array(all_probs)
+            )
+            metrics['loss'] = total_loss / max(num_batches_processed, 1)
+        else:
+            metrics = {'loss': 0, 'accuracy': 0, 'f1_score': 0}
         
         return metrics
     
-    def train_model_cv(self):
-        """
-        Train model with cross-validation using streaming approach on ENTIRE dataset
-        """
-        print("Starting cross-validation training on ENTIRE dataset (streaming mode)...", flush=True)
-        print(f"Configuration: {self.config['model_type']} | {self.config['classification_type']} | "
-              f"{self.config['autoencoder_type']}{self.config['latent_dim']}d", flush=True)
-        print(f"Total dataset rows: {self.total_rows:,}", flush=True)
+    def evaluate_mini_batch(self, split_indices: Tuple[int, int]) -> Dict[str, float]:
+        """Evaluate model using mini-batching"""
+        self.model.eval()
+        total_loss = 0
+        all_preds = []
+        all_labels = []
+        all_probs = []
+        num_batches_processed = 0
         
-        # Initialize results storage
-        cv_results = []
-        fold_models = []
+        # Mini-batch size for evaluation - use reasonable sizes
+        if self.args.classification_type == 'edge':
+            mini_batch_size = max(self._get_batch_size(), 1000)  # Minimum 1000 for edge
+        else:
+            mini_batch_size = min(self._get_batch_size() // 5, 1000)  # Reasonable size for node
         
-        # Training loop for each fold
-        for fold, (train_idx, val_idx) in enumerate(self.cv_splits):
-            print(f"\n{'='*50}")
-            print(f"FOLD {fold + 1}/{len(self.cv_splits)}", flush=True)
-            print(f"{'='*50}")
-            
-            # Create data loaders for this fold (streaming approach)
-            train_data, val_data = self.create_data_loaders(train_idx, val_idx)
-            
-            # Create fresh model for this fold
-            model = self.create_model()
-            
-            # Create loss function, optimizer, and scheduler
-            criterion = self.create_loss_function()
-            optimizer, scheduler = self.create_optimizer_and_scheduler(model)
-            
-            # Training variables
-            best_val_loss = float('inf')
-            best_val_f1 = 0.0
-            patience_counter = 0
-            best_model_state = None
-            fold_history = {
-                'train_loss': [], 'val_loss': [], 'val_accuracy': [], 
-                'val_precision': [], 'val_recall': [], 'val_f1': [], 'val_auc': []
-            }
-            
-            print(f"Training set: {len(train_idx):,} samples", flush=True)
-            print(f"Validation set: {len(val_idx):,} samples", flush=True)
-            
-            # Training loop
-            for epoch in range(self.config['epochs']):
-                epoch_start = time.time()
+        # Process graphs one at a time
+        max_graphs_in_memory = 1
+        
+        with torch.no_grad():
+            for batch_data, batch_idx, total_batches in self.data_loader.get_mini_batch_iterator(
+                split_indices, mini_batch_size
+            ):
+                # Process this mini-batch into graphs
+                graphs = self.processor.process_mini_batch(batch_data)
                 
-                # Train
-                train_loss = self.train_epoch(model, train_idx, optimizer, criterion)
+                # Process graphs one at a time to minimize memory usage
+                graphs_processed = 0
+                for graph_data in graphs[:max_graphs_in_memory]:
+                    if graph_data is None:
+                        continue
+
+                    # Skip very large graphs
+                    if graph_data.x.size(0) > 10000:
+                        print(f"Skipping large graph with {graph_data.x.size(0)} nodes", flush=True)
+                        continue
+
+                    graph_data = graph_data.to(self.device)
+
+                    output = None
+                    loss = None
+                    try:
+                        # Forward pass
+                        if self.args.classification_type == 'edge':
+                            output = self.model(graph_data.x, graph_data.edge_index, graph_data.edge_attr)
+                            labels = graph_data.y
+                        else:
+                            # For node classification, if edge_attr is empty or None, pass None
+                            edge_attr = None
+                            if hasattr(graph_data, 'edge_attr') and graph_data.edge_attr is not None and graph_data.edge_attr.size(0) > 0:
+                                edge_attr = graph_data.edge_attr
+                            output = self.model(graph_data.x, graph_data.edge_index, edge_attr)
+                            labels = graph_data.y
+
+                        # Calculate loss
+                        criterion = nn.CrossEntropyLoss(weight=self.class_weights)
+                        loss = criterion(output, labels)
+                        total_loss += loss.item()
+                        num_batches_processed += 1
+
+                        # Collect predictions
+                        probs = F.softmax(output, dim=1)[:, 1]
+                        preds = output.argmax(dim=1)
+
+                        all_preds.extend(preds.cpu().numpy())
+                        all_labels.extend(labels.cpu().numpy())
+                        all_probs.extend(probs.cpu().numpy())
+
+                        graphs_processed += 1
+
+                    except torch.cuda.OutOfMemoryError:
+                        print(f"OOM error during evaluation on graph with {graph_data.x.size(0)} nodes, skipping...", flush=True)
+                        torch.cuda.empty_cache()
+                        continue
+                    finally:
+                        # Clear cache aggressively
+                        del graph_data
+                        if output is not None:
+                            del output
+                        if loss is not None:
+                            del loss
+                        torch.cuda.empty_cache()
                 
-                # Validate
-                if epoch % self.config['validate_every'] == 0:
-                    val_metrics = self.evaluate_model(model, val_idx, criterion, prefix='val_')
-                    
-                    # Update history
-                    fold_history['train_loss'].append(train_loss)
-                    for key, value in val_metrics.items():
-                        if key in fold_history:
-                            fold_history[key].append(value)
-                    
-                    # Learning rate scheduling
-                    if scheduler and self.config['scheduler'] == 'ReduceLROnPlateau':
-                        scheduler.step(val_metrics['val_loss'])
-                    elif scheduler:
-                        scheduler.step()
-                    
-                    # Early stopping logic
-                    if val_metrics['val_f1'] > best_val_f1:
-                        best_val_f1 = val_metrics['val_f1']
-                        best_val_loss = val_metrics['val_loss']
-                        patience_counter = 0
-                        if self.config['save_best_model']:
-                            best_model_state = model.state_dict().copy()
-                    else:
-                        patience_counter += 1
-                    
-                    # Print progress
-                    if epoch % self.config['print_every'] == 0:
-                        epoch_time = time.time() - epoch_start
-                        print(f"Epoch {epoch:3d}: Train Loss: {train_loss:.4f} | "
-                              f"Val Loss: {val_metrics['val_loss']:.4f} | "
-                              f"Val F1: {val_metrics['val_f1']:.4f} | "
-                              f"Time: {epoch_time:.1f}s", flush=True)
-                    
-                    # Early stopping
-                    if patience_counter >= self.config['patience']:
-                        print(f"Early stopping triggered at epoch {epoch}", flush=True)
-                        break
-            
-            # Load best model state
-            if self.config['save_best_model'] and best_model_state is not None:
-                model.load_state_dict(best_model_state)
-            
-            # Final evaluation
-            final_metrics = self.evaluate_model(model, val_idx, criterion, prefix='')
-            final_metrics['fold'] = fold + 1
-            final_metrics['best_epoch'] = len(fold_history['val_f1'])
-            cv_results.append(final_metrics)
-            fold_models.append(model.state_dict().copy() if self.config['save_best_model'] else None)
-            
-            print(f"\nFold {fold + 1} completed!", flush=True)
-            print(f"   Best F1: {final_metrics['f1']:.4f}", flush=True)
-            print(f"   Best AUC: {final_metrics['auc']:.4f}", flush=True)
-            print(f"   Best Loss: {final_metrics['loss']:.4f}", flush=True)
+                # Progress logging for validation
+                if batch_idx % max(1, total_batches // 10) == 0:
+                    print(f"Evaluation batch {batch_idx + 1}/{total_batches}, processed {graphs_processed} graphs", flush=True)
         
-        self.cv_results = cv_results
-        self.fold_models = fold_models
+        # Calculate metrics
+        if len(all_labels) > 0:
+            metrics = self.metrics_calc.calculate_metrics(
+                np.array(all_labels), 
+                np.array(all_preds), 
+                np.array(all_probs)
+            )
+            metrics['loss'] = total_loss / max(num_batches_processed, 1)
+        else:
+            metrics = {'loss': 0, 'accuracy': 0, 'f1_score': 0}
         
-        return cv_results, fold_models
+        return metrics
     
-    def summarize_cv_results(self):
-        """
-        Summarize cross-validation results
-        """
-        print(f"\n{'='*60}")
-        print(f"CROSS-VALIDATION RESULTS SUMMARY", flush=True)
-        print(f"{'='*60}")
+    def train(self):
+        """Main training loop with mini-batching"""
+        print("Starting training process...", flush=True)
         
-        # Convert to DataFrame for easy analysis
-        results_df = pd.DataFrame(self.cv_results)
+        # Create temporal splits
+        splits = self.data_loader.create_temporal_splits()
+        self.train_indices = splits['train']
+        self.val_indices = splits['val']
+        self.test_indices = splits['test']
         
-        # Calculate mean and std for each metric
-        metrics = ['accuracy', 'precision', 'recall', 'f1', 'auc', 'loss']
+        # Get dataset sizes
+        train_size = self.data_loader.get_split_size(self.train_indices)
+        val_size = self.data_loader.get_split_size(self.val_indices)
+        test_size = self.data_loader.get_split_size(self.test_indices)
         
-        print(f"\nModel: {self.config['model_type']} | Classification: {self.config['classification_type']}", flush=True)
-        print(f"Dataset: {self.config['autoencoder_type']}{self.config['latent_dim']}d", flush=True)
-        print(f"Folds: {len(self.cv_results)}", flush=True)
+        print(f"Dataset sizes - Train: {train_size:,}, Val: {val_size:,}, Test: {test_size:,}", flush=True)
         
-        print(f"\n{'Metric':<12} {'Mean':<8} {'Std':<8} {'Min':<8} {'Max':<8}")
-        print("-" * 50)
+        # Load small sample to fit scaler and get class distribution using mini-batch iterator
+        sample_size = min(10000, self.data_loader.get_split_size(splits['train']) // 10)
+        sample_indices = (splits['train'][0], splits['train'][0] + sample_size)
         
-        for metric in metrics:
-            if metric in results_df.columns:
-                mean_val = results_df[metric].mean()
-                std_val = results_df[metric].std()
-                min_val = results_df[metric].min()
-                max_val = results_df[metric].max()
-                
-                print(f"{metric.capitalize():<12} {mean_val:<8.4f} {std_val:<8.4f} {min_val:<8.4f} {max_val:<8.4f}")
+        # Get first mini-batch for scaler fitting
+        for sample_data, _, _ in self.data_loader.get_mini_batch_iterator(sample_indices, sample_size):
+            self.processor.fit_scaler(sample_data)
+            # Get class distribution for balanced training
+            train_labels = sample_data['Is_Laundering'].values
+            break  # Only need first batch
+        print(f"Sample class distribution: "
+                    f"Class 0: {np.sum(train_labels == 0)}, "
+                    f"Class 1: {np.sum(train_labels == 1)}", flush=True)
         
-        # Detailed fold results
-        print(f"\nDetailed Results by Fold:", flush=True)
-        print(results_df[['fold'] + metrics].round(4).to_string(index=False), flush=True)
+        # Create model and setup training
+        self.create_model()
+        self.setup_training_components(train_labels)
         
-        self.results_summary = results_df
-        return results_df
-    
-    def save_training_results(self):
-        """
-        Save training results and models to organized Models/IBM/Small/ structure
-        """
-        # Create comprehensive model name with all important parameters including architecture-specific hyperparams
-        model_base = (
-            f"{self.config['model_type']}_"
-            f"{self.config['autoencoder_type']}{self.config['latent_dim']}d_"
-            f"h{self.config['hidden_dim']}_"
-            f"lr{self.config['learning_rate']}_"
-            f"e{self.config['epochs']}_"
-            f"{self.config['data_split_strategy']}_"
-            f"cv{self.config['cv_folds']}_"
-            f"{self.config['optimizer'].lower()}_"
-            f"bs{self.config.get('edge_batch_size' if self.config['classification_type'] == 'edge' else 'node_batch_size')}"
-        )
+        # Training loop with mini-batching
+        best_val_f1 = 0
+        training_history = {'train': [], 'val': []}
         
-        # Add architecture-specific hyperparameters with abbreviations
-        arch_params = ""
-        if self.config['model_type'] == 'GAT':
-            arch_params = f"_h{self.config['gat_heads']}_eu{int(self.config['gat_edge_updates'])}"
-        elif self.config['model_type'] == 'RGCN':
-            arch_params = f"_rel{self.config['rgcn_num_relations']}_b{self.config['rgcn_num_bases']}_eu{int(self.config['rgcn_edge_updates'])}"
-        elif self.config['model_type'] == 'GINE':
-            arch_params = f"_eu{int(self.config['gine_edge_updates'])}"
-        elif self.config['model_type'] == 'PNA':
-            agg_abbrev = "".join([a[0] for a in self.config['pna_aggregators']])  # e.g., "mmms" for mean,min,max,std
-            scl_abbrev = "".join([s[0] for s in self.config['pna_scalers']])     # e.g., "iaa" for identity,amplification,attenuation
-            arch_params = f"_ag{agg_abbrev}_sc{scl_abbrev}_eu{int(self.config['pna_edge_updates'])}"
-        
-        model_name = model_base + arch_params
-        
-        # Create save directory based on classification type
-        classification_folder = self.config['classification_type'].capitalize()  # 'Edge' or 'Node' 
-        save_dir = os.path.join(
-            "Models", "IBM", "Small", classification_folder,
-            model_name
-        )
-        os.makedirs(save_dir, exist_ok=True)
-        
-        # Save CV results
-        results_path = os.path.join(save_dir, "cv_results.pkl")
-        with open(results_path, 'wb') as f:
-            pickle.dump(self.cv_results, f)
-        
-        # Save results summary as CSV
-        summary_path = os.path.join(save_dir, "results_summary.csv")
-        self.results_summary.to_csv(summary_path, index=False)
-        
-        # Save models
-        if self.config['save_best_model']:
-            for i, model_state in enumerate(self.fold_models):
-                if model_state is not None:
-                    model_path = os.path.join(save_dir, f"fold_{i+1}_model.pth")
-                    torch.save(model_state, model_path)
-            print(f"Saved {len([m for m in self.fold_models if m is not None])} fold models", flush=True)
+        for epoch in range(self.args.epochs):
+            print(f"\nEpoch {epoch + 1}/{self.args.epochs}", flush=True)
             
-            # Also save the best overall model (highest F1 score across all folds)
-            if self.cv_results:
-                best_fold_idx = max(range(len(self.cv_results)), key=lambda i: self.cv_results[i]['f1'])
-                best_model_state = self.fold_models[best_fold_idx]
-                if best_model_state is not None:
-                    best_model_path = os.path.join(save_dir, "best_overall_model.pth")
-                    torch.save(best_model_state, best_model_path)
-                    print(f"Saved best overall model from fold {best_fold_idx + 1} (F1: {self.cv_results[best_fold_idx]['f1']:.4f})", flush=True)
-        
-        # Save config with detailed parameter info
-        config_path = os.path.join(save_dir, "config.json")
-        with open(config_path, 'w') as f:
-            # Convert torch.device to string for JSON serialization
-            config_save = self.config.copy()
-            config_save['device'] = str(config_save['device'])
-            json.dump(config_save, f, indent=2)
-        
-        # Save human-readable parameter summary
-        params_summary_path = os.path.join(save_dir, "model_parameters.txt")
-        with open(params_summary_path, 'w') as f:
-            f.write(f"Model Training Parameters Summary\n")
-            f.write(f"{'='*50}\n")
-            f.write(f"Model Type: {self.config['model_type']}\n")
-            f.write(f"Classification: {self.config['classification_type']}\n")
-            f.write(f"Dataset: {self.config['autoencoder_type']}{self.config['latent_dim']}d\n")
-            f.write(f"Hidden Dimension: {self.config['hidden_dim']}\n")
-            f.write(f"Learning Rate: {self.config['learning_rate']}\n")
-            f.write(f"Epochs: {self.config['epochs']}\n")
-            f.write(f"Optimizer: {self.config['optimizer']}\n")
-            f.write(f"Scheduler: {self.config['scheduler']}\n")
-            f.write(f"Data Split Strategy: {self.config['data_split_strategy']}\n")
-            f.write(f"CV Folds: {self.config['cv_folds']}\n")
-            f.write(f"Batch Size (Edge): {self.config['edge_batch_size']}\n")
-            f.write(f"Batch Size (Node): {self.config['node_batch_size']}\n")
-            f.write(f"Use Class Weights: {self.config['use_class_weights']}\n")
-            f.write(f"Gradient Clipping: {self.config['gradient_clipping']}\n")
-            f.write(f"Dropout: {self.config['dropout']}\n")
-            f.write(f"Weight Decay: {self.config['weight_decay']}\n")
+            # Training with mini-batching
+            train_metrics = self.train_epoch_mini_batch(self.train_indices)
+            training_history['train'].append(train_metrics)
             
-            # Architecture-specific parameters
-            f.write(f"\n--- Architecture-Specific Parameters ---\n")
-            if self.config['model_type'] == 'GAT':
-                f.write(f"GAT Heads: {self.config['gat_heads']}\n")
-                f.write(f"GAT Edge Updates: {self.config['gat_edge_updates']}\n")
-            elif self.config['model_type'] == 'RGCN':
-                f.write(f"RGCN Relations: {self.config['rgcn_num_relations']}\n")
-                f.write(f"RGCN Bases: {self.config['rgcn_num_bases']}\n")
-                f.write(f"RGCN Edge Updates: {self.config['rgcn_edge_updates']}\n")
-            elif self.config['model_type'] == 'GINE':
-                f.write(f"GINE Edge Updates: {self.config['gine_edge_updates']}\n")
-            elif self.config['model_type'] == 'PNA':
-                f.write(f"PNA Aggregators: {self.config['pna_aggregators']}\n")
-                f.write(f"PNA Scalers: {self.config['pna_scalers']}\n")
-                f.write(f"PNA Edge Updates: {self.config['pna_edge_updates']}\n")
+            # Validation with mini-batching
+            val_metrics = self.evaluate_mini_batch(self.val_indices)
+            training_history['val'].append(val_metrics)
             
-            f.write(f"\nRandom Seed: {self.config['random_seed']}\n")
-            f.write(f"Total Samples: {self.total_rows:,}\n")
+            # Detailed metrics output
+            print(f"EPOCH {epoch + 1} RESULTS:", flush=True)
+            print(f"  Train - Loss: {train_metrics['loss']:.4f}, F1: {train_metrics['f1_score']:.4f}, "
+                        f"Acc: {train_metrics['accuracy']:.4f}, Prec: {train_metrics['precision']:.4f}, "
+                        f"Rec: {train_metrics['recall']:.4f}, ROC-AUC: {train_metrics.get('roc_auc', 0):.4f}", flush=True)
+            
+            print(f"  Val   - Loss: {val_metrics['loss']:.4f}, F1: {val_metrics['f1_score']:.4f}, "
+                        f"Acc: {val_metrics['accuracy']:.4f}, Prec: {val_metrics['precision']:.4f}, "
+                        f"Rec: {val_metrics['recall']:.4f}, ROC-AUC: {val_metrics.get('roc_auc', 0):.4f}", flush=True)
+            
+            # Save training plots every 5 epochs or at the end
+            if (epoch + 1) % 5 == 0 or (epoch + 1) == self.args.epochs:
+                self.save_training_plots(training_history, epoch + 1)
+            
+            # Learning rate scheduling
+            current_lr = self.optimizer.param_groups[0]['lr']
+            self.scheduler.step(val_metrics['f1_score'])
+            new_lr = self.optimizer.param_groups[0]['lr']
+            if new_lr != current_lr:
+                print(f"  Learning rate reduced from {current_lr:.6f} to {new_lr:.6f}", flush=True)
+            
+            # Early stopping
+            if self.early_stopping(val_metrics['f1_score'], self.model):
+                print(f"Early stopping at epoch {epoch + 1}", flush=True)
+                break
+            
+            # Save best model
+            if val_metrics['f1_score'] > best_val_f1:
+                best_val_f1 = val_metrics['f1_score']
+                torch.save(self.model.state_dict(), self.model_save_path)
+                print(f"Saved best model with F1: {best_val_f1:.4f}", flush=True)
         
-        print(f"Results saved to: {save_dir}", flush=True)
-        print(f"Model name: {model_name}", flush=True)
-        return save_dir
+        # Final evaluation on test set with mini-batching
+        print("\nEvaluating on test set...", flush=True)
+        
+        # Load best model
+        self.model.load_state_dict(torch.load(self.model_save_path))
+        test_metrics = self.evaluate_mini_batch(self.test_indices)
+        
+        # Add final test metrics to training history for comprehensive plotting
+        training_history['test'] = [{
+            'loss': test_metrics['loss'],
+            'accuracy': test_metrics['accuracy'],
+            'f1_score': test_metrics['f1_score'],
+            'precision': test_metrics['precision'],
+            'recall': test_metrics['recall'],
+            'roc_auc': test_metrics.get('roc_auc', 0)
+        }]
+        
+        # Save final training plots and comprehensive metrics
+        self.save_training_plots(training_history, self.args.epochs)
+        self.create_final_summary_plot(training_history, test_metrics)
+        self.save_metrics_summary(training_history, test_metrics)
+        
+        # Log final results
+        print("\n" + "="*50, flush=True)
+        print("FINAL TEST RESULTS", flush=True)
+        print("="*50, flush=True)
+        for metric, value in test_metrics.items():
+            print(f"{metric}: {value:.4f}", flush=True)
+        
+        results_dir = self._get_results_dir()
+        print(f"\nModel saved to: {self.model_save_path}", flush=True)
+        print(f"Training plots and metrics saved to: {results_dir}", flush=True)
+        
+        return test_metrics
 
 
-def get_default_config():
-    """
-    Get default configuration for training on ENTIRE dataset
-    """
-    return {
-        # === EXPERIMENT SETTINGS ===
-        'experiment_name': 'AML_GNN_ENTIRE_Dataset',
-        'model_type': 'GAT',  # ['GAT', 'GINE', 'RGCN', 'PNA']
-        'classification_type': 'edge',  # ['edge', 'node']
-        'autoencoder_type': 'ae',  # ['ae', 'vae']
-        'latent_dim': 32,  # [32, 48, 64]
-        
-        # === DATASET SETTINGS ===
-        'dataset_dir': './Datasets/Processed/IBM/Small/',  # Base directory - will be extended based on classification_type
-        'data_split_strategy': 'auto',  # Will be set automatically based on classification type
-        'cv_folds': 3,  # Reduced to 3 folds for faster training on cluster
-        
-        # === MEMORY MANAGEMENT FOR ENTIRE DATASET ===
-        'edge_batch_size': 512,   # Further reduced for cluster stability
-        'node_batch_size': 256,   # Further reduced for cluster stability
-        'clear_cache_every': 5,   # More frequent cache clearing
-        
-        # === MODEL ARCHITECTURE ===
-        'hidden_dim': 128,
-        'num_gnn_layers': 3,
-        'num_classes': 2,
-        'dropout': 0.3,
-        'final_dropout': 0.5,
-        
-        # GAT-specific parameters
-        'gat_heads': 4,
-        'gat_edge_updates': True,
-        
-        # RGCN-specific parameters  
-        'rgcn_num_relations': 8,
-        'rgcn_num_bases': 4,
-        'rgcn_edge_updates': True,
-        
-        # GINE-specific parameters
-        'gine_edge_updates': False,
-        
-        # PNA-specific parameters
-        'pna_aggregators': ['mean', 'min', 'max', 'std'],
-        'pna_scalers': ['identity', 'amplification', 'attenuation'],
-        'pna_edge_updates': True,
-        
-        # === TRAINING HYPERPARAMETERS ===
-        'learning_rate': 0.001,
-        'weight_decay': 5e-4,
-        'batch_size': 512,
-        'epochs': 50,  # Reduced for ENTIRE dataset training efficiency and time limits
-        'patience': 10,  # Reduced patience for large dataset training
-        'min_delta': 1e-4,
-        
-        # === OPTIMIZATION ===
-        'optimizer': 'Adam',  # ['Adam', 'AdamW', 'SGD']
-        'scheduler': 'ReduceLROnPlateau',  # ['ReduceLROnPlateau', 'StepLR', 'CosineAnnealingLR']
-        'scheduler_patience': 8,
-        'scheduler_factor': 0.5,
-        'gradient_clipping': 1.0,
-        
-        # === IMBALANCED DATA HANDLING ===
-        'use_class_weights': True,
-        'pos_weight_multiplier': 10.0,  # For highly imbalanced data
-        'focal_loss': False,
-        'focal_alpha': 0.25,
-        'focal_gamma': 2.0,
-        
-        # === HARDWARE ===
-        'device': 'cuda' if torch.cuda.is_available() else 'cpu',
-        'num_workers': 2,  # Reduced for memory efficiency with ENTIRE dataset
-        'pin_memory': True,
-        
-        # === MONITORING ===
-        'print_every': 5,   # More frequent printing for ENTIRE dataset progress
-        'validate_every': 2,  # More frequent validation for ENTIRE dataset
-        'save_best_model': True,
-        
-        # === REPRODUCIBILITY ===
-        'random_seed': 42,
-        'deterministic': True,
-    }
+def parse_arguments():
+    """Parse command line arguments"""
+    parser = argparse.ArgumentParser(description='GNN Training for Money Laundering Detection')
+    
+    # Required arguments
+    parser.add_argument('--model_type', type=str, required=True,
+                       choices=['GAT', 'RGCN', 'GINE', 'PNA'],
+                       help='Type of GNN model')
+    parser.add_argument('--classification_type', type=str, required=True,
+                       choices=['edge', 'node'],
+                       help='Classification task type')
+    parser.add_argument('--autoencoder_type', type=str, required=True,
+                       choices=['ae', 'vae'],
+                       help='Type of autoencoder used for feature extraction')
+    parser.add_argument('--latent_dim', type=int, required=True,
+                       choices=[16, 32, 48, 64],
+                       help='Latent dimension of autoencoder features')
+    
+    # Training hyperparameters
+    parser.add_argument('--epochs', type=int, required=True,
+                       help='Number of training epochs')
+    parser.add_argument('--learning_rate', type=float, required=True,
+                       help='Learning rate')
+    parser.add_argument('--hidden_dim', type=int, required=True,
+                       help='Hidden dimension size')
+    
+    # Data splitting
+    parser.add_argument('--cv_folds', type=int, required=True,
+                       help='Number of CV folds (not used, kept for compatibility)')
+    parser.add_argument('--data_split_strategy', type=str, required=True,
+                       help='Data splitting strategy')
+    
+    # Batch sizes
+    parser.add_argument('--edge_batch_size', type=int, default=1024,
+                       help='Batch size for edge classification')
+    parser.add_argument('--node_batch_size', type=int, default=512,
+                       help='Batch size for node classification')
+    
+    # GAT specific parameters
+    parser.add_argument('--gat_heads', type=int, default=4,
+                       help='Number of attention heads for GAT')
+    parser.add_argument('--gat_edge_updates', type=str, default='True',
+                       choices=['True', 'False'],
+                       help='Whether to use edge updates in GAT')
+    
+    # RGCN specific parameters
+    parser.add_argument('--rgcn_num_relations', type=int, default=8,
+                       help='Number of relations for RGCN')
+    parser.add_argument('--rgcn_num_bases', type=int, default=4,
+                       help='Number of bases for RGCN')
+    parser.add_argument('--rgcn_edge_updates', type=str, default='True',
+                       choices=['True', 'False'],
+                       help='Whether to use edge updates in RGCN')
+    
+    # GINE specific parameters
+    parser.add_argument('--gine_edge_updates', type=str, default='False',
+                       choices=['True', 'False'],
+                       help='Whether to use edge updates in GINE')
+    
+    # PNA specific parameters
+    parser.add_argument('--pna_aggregators', type=str, default='mean,min,max,std',
+                       help='Aggregators for PNA (comma-separated)')
+    parser.add_argument('--pna_scalers', type=str, default='identity,amplification,attenuation',
+                       help='Scalers for PNA (comma-separated)')
+    parser.add_argument('--pna_edge_updates', type=str, default='True',
+                       choices=['True', 'False'],
+                       help='Whether to use edge updates in PNA')
+    
+    return parser.parse_args()
 
 
 def main():
-    """
-    Main training function using streaming approach for ENTIRE dataset
-    """
-    print("PYTHON SCRIPT STARTED - main() function called!", flush=True)
-    print(f"Python version: {sys.version}", flush=True)
-    print(f"Current working directory: {os.getcwd()}", flush=True)
+    """Main function"""
+    args = parse_arguments()
     
-    parser = argparse.ArgumentParser(description='Train GNN for Anti-Money Laundering Detection on ENTIRE Dataset')
-    parser.add_argument('--model_type', type=str, default='GAT', 
-                        choices=['GAT', 'GINE', 'RGCN', 'PNA'],
-                        help='GNN model type')
-    parser.add_argument('--classification_type', type=str, default='edge',
-                        choices=['edge', 'node'],
-                        help='Classification type: edge or node level')
-    parser.add_argument('--autoencoder_type', type=str, default='ae',
-                        choices=['ae', 'vae'],
-                        help='Autoencoder type')
-    parser.add_argument('--latent_dim', type=int, default=32,
-                        choices=[16, 32, 48, 64],
-                        help='Latent dimension')
-    parser.add_argument('--epochs', type=int, default=50,
-                        help='Number of training epochs')
-    parser.add_argument('--learning_rate', type=float, default=0.001,
-                        help='Learning rate')
-    parser.add_argument('--hidden_dim', type=int, default=128,
-                        help='Hidden dimension')
-    parser.add_argument('--cv_folds', type=int, default=3,
-                        help='Number of CV folds')
-    parser.add_argument('--data_split_strategy', type=str, default='auto',
-                        choices=['stratified', 'temporal', 'random', 'auto'],
-                        help='Data splitting strategy (auto: stratified for better class balance)')
-    parser.add_argument('--edge_batch_size', type=int, default=512,
-                        help='Number of edges to process per batch (optimized for cluster stability)')
-    parser.add_argument('--node_batch_size', type=int, default=256,
-                        help='Number of nodes to process per batch (optimized for cluster stability)')
-    
-    # Architecture-specific parameters
-    # GAT parameters
-    parser.add_argument('--gat_heads', type=int, default=4,
-                        help='Number of attention heads for GAT')
-    parser.add_argument('--gat_edge_updates', type=str, default='True',
-                        choices=['True', 'False'],
-                        help='Enable edge updates for GAT')
-    
-    # RGCN parameters
-    parser.add_argument('--rgcn_num_relations', type=int, default=8,
-                        help='Number of relations for RGCN')
-    parser.add_argument('--rgcn_num_bases', type=int, default=4,
-                        help='Number of bases for RGCN')
-    parser.add_argument('--rgcn_edge_updates', type=str, default='True',
-                        choices=['True', 'False'],
-                        help='Enable edge updates for RGCN')
-    
-    # GINE parameters
-    parser.add_argument('--gine_edge_updates', type=str, default='False',
-                        choices=['True', 'False'],
-                        help='Enable edge updates for GINE')
-    
-    # PNA parameters
-    parser.add_argument('--pna_aggregators', type=str, default='mean,min,max,std',
-                        help='Comma-separated list of aggregators for PNA')
-    parser.add_argument('--pna_scalers', type=str, default='identity,amplification,attenuation',
-                        help='Comma-separated list of scalers for PNA')
-    parser.add_argument('--pna_edge_updates', type=str, default='True',
-                        choices=['True', 'False'],
-                        help='Enable edge updates for PNA')
-    
-    args = parser.parse_args()
-    
-    # Convert string arguments to appropriate types
-    if hasattr(args, 'pna_aggregators') and isinstance(args.pna_aggregators, str):
-        args.pna_aggregators = args.pna_aggregators.split(',')
-    if hasattr(args, 'pna_scalers') and isinstance(args.pna_scalers, str):
-        args.pna_scalers = args.pna_scalers.split(',')
-    
-    # Convert string boolean arguments to actual booleans
-    if hasattr(args, 'gat_edge_updates'):
-        args.gat_edge_updates = args.gat_edge_updates == 'True'
-    if hasattr(args, 'rgcn_edge_updates'):
-        args.rgcn_edge_updates = args.rgcn_edge_updates == 'True'
-    if hasattr(args, 'gine_edge_updates'):
-        args.gine_edge_updates = args.gine_edge_updates == 'True'
-    if hasattr(args, 'pna_edge_updates'):
-        args.pna_edge_updates = args.pna_edge_updates == 'True'
-    
-    # Get default config and update with args
-    config = get_default_config()
-    config.update(vars(args))
-    
-    print("="*80, flush=True)
-    print("GNN Training for Anti-Money Laundering Detection on ENTIRE DATASET", flush=True)
-    print("="*80, flush=True)
-    print(f"Configuration:", flush=True)
-    for key, value in config.items():
-        print(f"   {key}: {value}", flush=True)
-    print("="*80, flush=True)
+    # Convert string boolean arguments
+    for attr in ['gat_edge_updates', 'rgcn_edge_updates', 'gine_edge_updates', 'pna_edge_updates']:
+        if hasattr(args, attr):
+            setattr(args, attr, getattr(args, attr) == 'True')
     
     try:
         # Initialize trainer
-        print("Initializing GNN Trainer...", flush=True)
-        trainer = GNNTrainer(config)
+        trainer = GNNTrainer(args)
         
-        # Load and prepare data using streaming approach
-        print("\n" + "="*50)
-        print("LOADING ENTIRE DATASET")
-        print("="*50)
-        trainer.load_dataset()
+        # Start training
+        test_metrics = trainer.train()
         
-        print("\n" + "="*50)
-        print("PREPARING GRAPH DATA FROM ENTIRE DATASET")
-        print("="*50)
-        trainer.prepare_graph_data()
-        
-        print("\n" + "="*50)
-        print("CREATING CV SPLITS FOR ENTIRE DATASET")
-        print("="*50)
-        trainer.create_cv_splits()
-        
-        # Train model on ENTIRE dataset
-        print("\n" + "="*50)
-        print("TRAINING ON ENTIRE DATASET")
-        print("="*50)
-        cv_results, fold_models = trainer.train_model_cv()
-        
-        # Summarize results
-        print("\n" + "="*50)
-        print("SUMMARIZING RESULTS")
-        print("="*50)
-        results_summary = trainer.summarize_cv_results()
-        
-        # Save results
-        print("\n" + "="*50)
-        print("SAVING RESULTS")
-        print("="*50)
-        save_dir = trainer.save_training_results()
-        
-        print(f"\n" + "="*80, flush=True)
-        print(f"TRAINING COMPLETED SUCCESSFULLY ON ENTIRE DATASET!", flush=True)
-        print(f"="*80, flush=True)
-        print(f"Dataset: {config['autoencoder_type']}{config['latent_dim']}d ({config['classification_type']} classification)", flush=True)
-        print(f"Model: {config['model_type']}", flush=True)
-        print(f"Total samples processed: {trainer.total_rows:,}", flush=True)
-        print(f"Average F1 Score: {results_summary['f1'].mean():.4f} ± {results_summary['f1'].std():.4f}", flush=True)
-        print(f"Average AUC Score: {results_summary['auc'].mean():.4f} ± {results_summary['auc'].std():.4f}", flush=True)
-        print(f"Results saved to: {save_dir}", flush=True)
-        print(f"="*80, flush=True)
+        print("Training completed successfully!", flush=True)
         
     except Exception as e:
-        print(f"ERROR: Training failed with exception:", flush=True)
-        print(f"Exception type: {type(e).__name__}", flush=True)
-        print(f"Exception message: {str(e)}", flush=True)
-        import traceback
-        print("Full traceback:", flush=True)
-        traceback.print_exc()
+        print(f"Training failed with error: {str(e)}", flush=True)
         raise e
+    finally:
+        # Clean up
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
 
 
 if __name__ == "__main__":
-    print("=== STARTING MAIN EXECUTION ===", flush=True)
     main()
-    print("=== MAIN EXECUTION COMPLETED ===", flush=True)

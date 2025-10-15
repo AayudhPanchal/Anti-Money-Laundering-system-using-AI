@@ -201,20 +201,36 @@ class GINNodeClassifier(BaseNodeGNN):
         self.n_hidden = n_hidden
         self.num_gnn_layers = num_gnn_layers
         self.final_dropout = final_dropout
+        self.edge_dim = edge_dim
 
         self.node_emb = nn.Linear(num_features, n_hidden)
-        self.edge_emb = nn.Linear(edge_dim, n_hidden)
+        # Only create edge embedding if edge_dim > 0
+        if edge_dim > 0:
+            self.edge_emb = nn.Linear(edge_dim, n_hidden)
+        else:
+            self.edge_emb = None
 
-        from torch_geometric.nn import GINEConv
+        from torch_geometric.nn import GINEConv, GINConv
         self.convs = nn.ModuleList()
         self.batch_norms = nn.ModuleList()
         
         for _ in range(self.num_gnn_layers):
-            conv = GINEConv(nn.Sequential(
-                nn.Linear(self.n_hidden, self.n_hidden), 
-                nn.ReLU(), 
-                nn.Linear(self.n_hidden, self.n_hidden)
-                ), edge_dim=self.n_hidden)
+            # For node classification, prefer GINConv (no edge features) for simplicity
+            # Only use GINEConv if edge features are specifically required
+            if edge_dim > 0 and hasattr(self, 'use_edge_features') and self.use_edge_features:
+                # Use GINEConv for edge features (only when explicitly requested)
+                conv = GINEConv(nn.Sequential(
+                    nn.Linear(self.n_hidden, self.n_hidden), 
+                    nn.ReLU(), 
+                    nn.Linear(self.n_hidden, self.n_hidden)
+                    ), edge_dim=self.n_hidden)
+            else:
+                # Use regular GINConv for node classification (default)
+                conv = GINConv(nn.Sequential(
+                    nn.Linear(self.n_hidden, self.n_hidden), 
+                    nn.ReLU(), 
+                    nn.Linear(self.n_hidden, self.n_hidden)
+                    ))
             self.convs.append(conv)
             self.batch_norms.append(BatchNorm(n_hidden))
 
@@ -229,12 +245,33 @@ class GINNodeClassifier(BaseNodeGNN):
                 edge_attr: Optional[torch.Tensor] = None, 
                 batch: Optional[torch.Tensor] = None):
         """Forward pass for node classification"""
+        # Input validation
+        if x is None:
+            raise ValueError("Input node features (x) cannot be None")
+        if edge_index is None:
+            raise ValueError("Edge index cannot be None")
+            
         x = self.node_emb(x)
-        if edge_attr is not None:
-            edge_attr = self.edge_emb(edge_attr)
-
+        
+        # For node classification, we use GINConv by default (no edge attributes needed)
         for i in range(self.num_gnn_layers):
-            x = (x + F.relu(self.batch_norms[i](self.convs[i](x, edge_index, edge_attr)))) / 2
+            # Check if this layer needs edge attributes
+            if hasattr(self.convs[i], 'edge_dim'):
+                # This is GINEConv - requires edge attributes
+                if edge_attr is None:
+                    # Create dummy edge attributes of the right size
+                    num_edges = edge_index.size(1)
+                    edge_attr = torch.zeros(num_edges, self.n_hidden, 
+                                          device=x.device, dtype=x.dtype)
+                elif self.edge_emb is not None:
+                    edge_attr = self.edge_emb(edge_attr)
+                x_conv = self.convs[i](x, edge_index, edge_attr)
+            else:
+                # This is GINConv - no edge attributes needed
+                x_conv = self.convs[i](x, edge_index)
+            
+            # Apply batch norm and residual connection
+            x = (x + F.relu(self.batch_norms[i](x_conv))) / 2
 
         return self.mlp(x)
 
@@ -522,9 +559,13 @@ class PNAEdgeClassifier(BaseEdgeGNN):
         self.n_hidden = int((n_hidden // 5) * 5)
         self.edge_updates = edge_updates
         
-        # PNA specific aggregators and scalers
-        self.aggregators = ['mean', 'min', 'max', 'std']
-        self.scalers = ['identity', 'amplification', 'attenuation']
+        # PNA specific aggregators and scalers (reduced for memory efficiency)
+        if edge_updates:  # For edge classification, use fewer aggregators
+            self.aggregators = ['mean', 'max']  # Reduced from 4 to 2
+            self.scalers = ['identity', 'amplification']  # Reduced from 3 to 2
+        else:  # For node classification, use full set
+            self.aggregators = ['mean', 'min', 'max', 'std']
+            self.scalers = ['identity', 'amplification', 'attenuation']
         
         # Embedding layers
         self.node_emb = Linear(num_features, self.n_hidden)
@@ -536,13 +577,15 @@ class PNAEdgeClassifier(BaseEdgeGNN):
         self.batch_norms = nn.ModuleList()
         
         for _ in range(num_gnn_layers):
+            # Reduce towers for memory efficiency in edge classification
+            towers = 3 if edge_updates else 5  # Use fewer towers for edge classification
             conv = PNAConv(
                 in_channels=self.n_hidden,
                 out_channels=self.n_hidden,
                 aggregators=self.aggregators,
                 scalers=self.scalers,
                 deg=deg,
-                towers=5,
+                towers=towers,
                 pre_layers=1,
                 post_layers=1,
                 divide_input=False,
