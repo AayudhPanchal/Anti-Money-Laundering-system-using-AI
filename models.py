@@ -485,8 +485,11 @@ class PNANodeClassifier(BaseNodeGNN):
     
     def __init__(self, num_features: int = 16, n_classes: int = 2, n_hidden: int = 100,
                  num_gnn_layers: int = 3, deg: Optional[torch.Tensor] = None,
-                 dropout: float = 0.2, final_dropout: float = 0.5):
+                 dropout: float = 0.2, final_dropout: float = 0.5, edge_updates: bool = True):
         super().__init__(num_features, n_classes, n_hidden, num_gnn_layers, dropout, final_dropout)
+        
+        # Store edge_updates for compatibility (not used in node classifier)
+        self.edge_updates = edge_updates
         
         # Ensure hidden dimension is divisible by 5 (PNA requirement)
         self.n_hidden = int((n_hidden // 5) * 5)
@@ -494,6 +497,12 @@ class PNANodeClassifier(BaseNodeGNN):
         # PNA specific aggregators and scalers
         self.aggregators = ['mean', 'min', 'max', 'std']
         self.scalers = ['identity', 'amplification', 'attenuation']
+        
+        # Handle degree tensor - create default if None
+        if deg is None:
+            print("Warning: No degree information provided for PNA, using default", flush=True)
+            deg = torch.tensor([1.0] * 20, dtype=torch.float)
+        self.deg = deg
         
         # Node embedding
         self.node_emb = Linear(num_features, self.n_hidden)
@@ -508,7 +517,7 @@ class PNANodeClassifier(BaseNodeGNN):
                 out_channels=self.n_hidden,
                 aggregators=self.aggregators,
                 scalers=self.scalers,
-                deg=deg,
+                deg=self.deg,
                 towers=5,
                 pre_layers=1,
                 post_layers=1,
@@ -567,6 +576,12 @@ class PNAEdgeClassifier(BaseEdgeGNN):
             self.aggregators = ['mean', 'min', 'max', 'std']
             self.scalers = ['identity', 'amplification', 'attenuation']
         
+        # Handle degree tensor - create default if None
+        if deg is None:
+            print("Warning: No degree information provided for PNA Edge, using default", flush=True)
+            deg = torch.tensor([1.0] * 20, dtype=torch.float)
+        self.deg = deg
+        
         # Embedding layers
         self.node_emb = Linear(num_features, self.n_hidden)
         self.edge_emb = Linear(edge_dim, self.n_hidden)
@@ -584,7 +599,7 @@ class PNAEdgeClassifier(BaseEdgeGNN):
                 out_channels=self.n_hidden,
                 aggregators=self.aggregators,
                 scalers=self.scalers,
-                deg=deg,
+                deg=self.deg,
                 towers=towers,
                 pre_layers=1,
                 post_layers=1,
@@ -640,6 +655,285 @@ class PNAEdgeClassifier(BaseEdgeGNN):
 
 
 # =============================================================================
+# Hybrid Advanced Node Classifier
+# =============================================================================
+
+class HybridAdvancedNodeClassifier(BaseNodeGNN):
+    """
+    Advanced Hybrid GNN for Node-level Money Laundering Detection
+    
+    Integrates multiple GNN principles to reduce false positives:
+    - GAT-style attention mechanism for transaction importance scoring
+    - RGCN-style heterogeneous transformations per transaction type
+    - Temporal feature integration in attention scoring
+    - Residual connections for deep network stability
+    - Layer normalization for training stabilization
+    - Input feature projection MLP for optimal feature combination
+    - Strategic dropout for regularization
+    """
+    
+    def __init__(self, num_features: int = 16, n_classes: int = 2, n_hidden: int = 100,
+                 num_gnn_layers: int = 3, n_heads: int = 4, num_relations: int = 8,
+                 edge_dim: int = 19, dropout: float = 0.2, final_dropout: float = 0.5,
+                 use_temporal_attention: bool = True, input_projection_layers: int = 2):
+        super().__init__(num_features, n_classes, n_hidden, num_gnn_layers, dropout, final_dropout)
+        
+        # Ensure hidden dimension is divisible by number of heads
+        tmp_out = n_hidden // n_heads
+        self.n_hidden = tmp_out * n_heads
+        self.n_heads = n_heads
+        self.num_relations = num_relations
+        self.edge_dim = edge_dim
+        self.use_temporal_attention = use_temporal_attention
+        
+        # Input Feature Projection MLP (2-3 layers for optimal feature combination)
+        projection_layers = []
+        if input_projection_layers >= 1:
+            projection_layers.extend([
+                nn.Linear(num_features, self.n_hidden),
+                nn.ReLU(),
+                nn.Dropout(dropout)
+            ])
+        if input_projection_layers >= 2:
+            projection_layers.extend([
+                nn.Linear(self.n_hidden, self.n_hidden),
+                nn.ReLU(),
+                nn.Dropout(dropout)
+            ])
+        if input_projection_layers >= 3:
+            projection_layers.extend([
+                nn.Linear(self.n_hidden, self.n_hidden),
+                nn.ReLU(),
+                nn.Dropout(dropout)
+            ])
+        
+        self.input_projection = nn.Sequential(*projection_layers)
+        
+        # Edge feature projection for temporal integration
+        self.edge_projection = nn.Linear(edge_dim, self.n_hidden)
+        
+        # Heterogeneous/Relational transformation matrices (RGCN principle)
+        self.relation_transformations = nn.ModuleList([
+            nn.Linear(self.n_hidden, self.n_hidden) for _ in range(num_relations)
+        ])
+        
+        # Attention mechanism components (GAT principle with temporal integration)
+        self.attention_layers = nn.ModuleList()
+        self.layer_norms = nn.ModuleList()
+        
+        for _ in range(num_gnn_layers):
+            # Multi-head attention with temporal integration
+            attention_layer = nn.ModuleDict({
+                'W_query': nn.Linear(self.n_hidden, self.n_hidden),
+                'W_key': nn.Linear(self.n_hidden, self.n_hidden),
+                'W_value': nn.Linear(self.n_hidden, self.n_hidden),
+                'W_temporal': nn.Linear(self.n_hidden, self.n_hidden) if use_temporal_attention else None,
+                'attention_head': nn.MultiheadAttention(
+                    embed_dim=self.n_hidden,
+                    num_heads=n_heads,
+                    dropout=dropout,
+                    batch_first=True
+                )
+            })
+            self.attention_layers.append(attention_layer)
+            
+            # Layer normalization for stabilization
+            self.layer_norms.append(nn.LayerNorm(self.n_hidden))
+        
+        # Final classification head with dropout
+        self.classifier = nn.Sequential(
+            nn.Linear(self.n_hidden, self.n_hidden // 2),
+            nn.ReLU(),
+            nn.Dropout(final_dropout),
+            nn.Linear(self.n_hidden // 2, self.n_hidden // 4),
+            nn.ReLU(),
+            nn.Dropout(final_dropout),
+            nn.Linear(self.n_hidden // 4, n_classes)
+        )
+        
+        # Initialize weights
+        self._initialize_weights()
+    
+    def _initialize_weights(self):
+        """Initialize model weights using Xavier/Glorot initialization"""
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+    
+    def _extract_edge_type(self, edge_attr: torch.Tensor) -> torch.Tensor:
+        """Extract edge type from edge attributes (assumes last column is edge type)"""
+        if edge_attr is not None and edge_attr.size(1) > 0:
+            return edge_attr[:, -1].long().clamp(0, self.num_relations - 1)
+        else:
+            return torch.zeros(edge_attr.size(0) if edge_attr is not None else 0, 
+                             dtype=torch.long, device=edge_attr.device if edge_attr is not None else 'cpu')
+    
+    def _compute_temporal_attention_scores(self, node_features: torch.Tensor, 
+                                         edge_features: torch.Tensor, 
+                                         edge_index: torch.Tensor) -> torch.Tensor:
+        """
+        Compute attention scores with temporal feature integration
+        
+        Args:
+            node_features: Node feature matrix [num_nodes, hidden_dim]
+            edge_features: Edge feature matrix [num_edges, hidden_dim]
+            edge_index: Edge connectivity [2, num_edges]
+            
+        Returns:
+            attention_scores: Attention weights [num_edges]
+        """
+        src, dst = edge_index
+        
+        # Get source and destination node features
+        src_features = node_features[src]  # [num_edges, hidden_dim]
+        dst_features = node_features[dst]  # [num_edges, hidden_dim]
+        
+        # Combine node and temporal edge features for attention scoring
+        if self.use_temporal_attention and edge_features is not None:
+            # Temporal integration: combine source, destination, and temporal edge features
+            combined_features = src_features + dst_features + edge_features
+        else:
+            combined_features = src_features + dst_features
+        
+        # Compute attention scores using a simple scoring function
+        attention_scores = torch.sum(combined_features, dim=1)  # [num_edges]
+        attention_scores = F.softmax(attention_scores, dim=0)
+        
+        return attention_scores
+    
+    def _apply_heterogeneous_transformation(self, node_features: torch.Tensor, 
+                                          edge_index: torch.Tensor, 
+                                          edge_types: torch.Tensor) -> torch.Tensor:
+        """
+        Apply heterogeneous/relational transformations based on edge types (RGCN principle)
+        
+        Args:
+            node_features: Node features [num_nodes, hidden_dim]
+            edge_index: Edge connectivity [2, num_edges]
+            edge_types: Edge type for each edge [num_edges]
+            
+        Returns:
+            transformed_features: Transformed node features [num_nodes, hidden_dim]
+        """
+        src, dst = edge_index
+        num_nodes = node_features.size(0)
+        
+        # Initialize output features
+        transformed_features = torch.zeros_like(node_features)
+        
+        # Apply relation-specific transformations
+        for relation_id in range(self.num_relations):
+            # Find edges of this relation type
+            relation_mask = (edge_types == relation_id)
+            
+            if relation_mask.sum() > 0:
+                # Get edges of this relation
+                relation_edges = edge_index[:, relation_mask]
+                relation_src, relation_dst = relation_edges
+                
+                # Apply relation-specific transformation
+                relation_transform = self.relation_transformations[relation_id]
+                
+                # Aggregate messages from source nodes to destination nodes
+                src_transformed = relation_transform(node_features[relation_src])
+                
+                # Use scatter_add to aggregate messages to destination nodes
+                transformed_features.index_add_(0, relation_dst, src_transformed)
+        
+        # Add self-connections (identity transformation)
+        self_transform = self.relation_transformations[0]  # Use first transformation for self-loops
+        transformed_features += self_transform(node_features)
+        
+        return transformed_features
+    
+    def _message_passing_layer(self, x: torch.Tensor, edge_index: torch.Tensor, 
+                              edge_attr: Optional[torch.Tensor], layer_idx: int) -> torch.Tensor:
+        """
+        Single message passing layer with all integrated principles
+        
+        Args:
+            x: Node features [num_nodes, hidden_dim]
+            edge_index: Edge connectivity [2, num_edges]
+            edge_attr: Edge attributes [num_edges, edge_dim]
+            layer_idx: Current layer index
+            
+        Returns:
+            updated_x: Updated node features [num_nodes, hidden_dim]
+        """
+        residual = x  # Store for residual connection
+        
+        # 1. Project edge features for temporal integration
+        if edge_attr is not None:
+            projected_edge_features = self.edge_projection(edge_attr)
+            edge_types = self._extract_edge_type(edge_attr)
+        else:
+            projected_edge_features = None
+            edge_types = torch.zeros(edge_index.size(1), dtype=torch.long, device=x.device)
+        
+        # 2. Apply heterogeneous/relational transformations (RGCN principle)
+        x_transformed = self._apply_heterogeneous_transformation(x, edge_index, edge_types)
+        
+        # 3. Compute temporal attention scores (GAT principle with temporal integration)
+        if projected_edge_features is not None:
+            attention_scores = self._compute_temporal_attention_scores(
+                x, projected_edge_features, edge_index
+            )
+        else:
+            # Fallback to simple attention without temporal features
+            src, dst = edge_index
+            attention_scores = F.softmax(
+                torch.sum(x[src] * x[dst], dim=1), dim=0
+            )
+        
+        # 4. Apply attention-weighted message aggregation
+        src, dst = edge_index
+        
+        # Weight the transformed features by attention scores
+        weighted_messages = x_transformed[src] * attention_scores.unsqueeze(1)
+        
+        # Aggregate messages to destination nodes
+        aggregated = torch.zeros_like(x)
+        aggregated.index_add_(0, dst, weighted_messages)
+        
+        # 5. Apply residual connection
+        x_with_residual = residual + aggregated
+        
+        # 6. Apply layer normalization for stabilization
+        x_normalized = self.layer_norms[layer_idx](x_with_residual)
+        
+        # 7. Apply activation and dropout
+        x_output = F.relu(x_normalized)
+        x_output = F.dropout(x_output, p=self.dropout, training=self.training)
+        
+        return x_output
+    
+    def forward(self, x: torch.Tensor, edge_index: torch.Tensor, 
+                edge_attr: Optional[torch.Tensor] = None, 
+                batch: Optional[torch.Tensor] = None):
+        """Forward pass with integrated principles"""
+        
+        # Input validation
+        if x is None:
+            raise ValueError("Input node features (x) cannot be None")
+        if edge_index is None:
+            raise ValueError("Edge index cannot be None")
+        
+        # 1. Input Feature Projection MLP (optimal feature combination)
+        x = self.input_projection(x)
+        
+        # 2. Multiple message passing layers with all integrated principles
+        for layer_idx in range(self.num_gnn_layers):
+            x = self._message_passing_layer(x, edge_index, edge_attr, layer_idx)
+        
+        # 3. Final classification with dropout
+        output = self.classifier(x)
+        
+        return output
+
+
+# =============================================================================
 # Model Factory Functions
 # =============================================================================
 
@@ -664,6 +958,7 @@ def create_model(model_type: str, task_type: str, **kwargs):
         ('RGCN', 'edge'): RGCNEdgeClassifier,
         ('PNA', 'node'): PNANodeClassifier,
         ('PNA', 'edge'): PNAEdgeClassifier,
+        ('HYBRID', 'node'): HybridAdvancedNodeClassifier,  # New hybrid model
     }
     
     key = (model_type.upper(), task_type.lower())
@@ -683,7 +978,7 @@ def get_model_info():
     Returns information about available models and their configurations
     """
     info = {
-        'models': ['GINE', 'GAT', 'RGCN', 'PNA'],
+        'models': ['GINE', 'GAT', 'RGCN', 'PNA', 'HYBRID'],
         'tasks': ['node', 'edge'],
         'default_configs': {
             'node_features': 16,  # Latent features from AutoEncoder
@@ -693,8 +988,10 @@ def get_model_info():
             'num_classes': 2,
             'dropout': 0.2,
             'final_dropout': 0.5,
-            'num_relations': 8,  # For RGCN
-            'n_heads': 4,  # For GAT
+            'num_relations': 8,  # For RGCN and HYBRID
+            'n_heads': 4,  # For GAT and HYBRID
+            'use_temporal_attention': True,  # For HYBRID
+            'input_projection_layers': 2,  # For HYBRID
         }
     }
     return info
@@ -727,7 +1024,7 @@ if __name__ == "__main__":
     edge_attr = torch.randn(num_edges, 19)  # 19 edge features
     
     # Test each model type
-    for model_type in ['GINE', 'GAT', 'RGCN', 'PNA']:
+    for model_type in ['GINE', 'GAT', 'RGCN', 'PNA', 'HYBRID']:
         print(f"\n--- Testing {model_type} ---")
         
         # Node-level model
@@ -738,12 +1035,13 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"✗ {model_type} Node Classifier failed: {e}")
         
-        # Edge-level model
-        try:
-            edge_model = create_model(model_type, 'edge')
-            edge_output = edge_model(node_features, edge_index, edge_attr)
-            print(f"✓ {model_type} Edge Classifier: {edge_output.shape}")
-        except Exception as e:
-            print(f"✗ {model_type} Edge Classifier failed: {e}")
+        # Edge-level model (skip for HYBRID as it's node-only)
+        if model_type != 'HYBRID':
+            try:
+                edge_model = create_model(model_type, 'edge')
+                edge_output = edge_model(node_features, edge_index, edge_attr)
+                print(f"✓ {model_type} Edge Classifier: {edge_output.shape}")
+            except Exception as e:
+                print(f"✗ {model_type} Edge Classifier failed: {e}")
     
     print("\nModel creation test completed!")
