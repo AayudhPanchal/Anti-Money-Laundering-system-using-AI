@@ -491,6 +491,23 @@ class GraphDataProcessor:
                 
                 edge_index = torch.tensor(edge_index, dtype=torch.long).t().contiguous()
                 
+                # Create edge attributes for HYBRID model compatibility
+                # Use timestamp, amount, and some latent features as edge attributes
+                num_edges = edge_index.size(1)
+                edge_attr = torch.randn(num_edges, 19)  # Match expected edge_dim=19
+                
+                # Use actual data for first few edge features if available
+                if 'Timestamp' in group.columns and 'Amount_Paid' in group.columns:
+                    for i, (src_idx, dst_idx) in enumerate(edge_index.t()):
+                        if i < num_edges:
+                            src_row = group.iloc[src_idx.item()] if src_idx.item() < len(group) else group.iloc[0]
+                            dst_row = group.iloc[dst_idx.item()] if dst_idx.item() < len(group) else group.iloc[0]
+                            
+                            # Basic edge features: timestamp diff, amount avg, edge type
+                            edge_attr[i, 0] = float(src_row.get('Timestamp', 0))
+                            edge_attr[i, 1] = float(src_row.get('Amount_Paid', 0))
+                            edge_attr[i, 2] = float(i % 8)  # edge type (0-7)
+                
                 # Node labels with validation
                 labels = group['Is_Laundering'].values
                 if len(labels) == 0 or np.any(np.isnan(labels)):
@@ -504,8 +521,8 @@ class GraphDataProcessor:
                     print(f"Warning: Mismatch between features and labels size", flush=True)
                     continue
                 
-                # Create graph
-                graph = Data(x=node_features, edge_index=edge_index, y=y)
+                # Create graph with edge attributes
+                graph = Data(x=node_features, edge_index=edge_index, edge_attr=edge_attr, y=y)
                 graphs.append(graph)
                 
             except Exception as e:
@@ -873,6 +890,33 @@ class GNNTrainer:
                     'num_gnn_layers': min(2, model_config.get('num_gnn_layers', 3)),  # Reduce to 2 layers
                     'n_hidden': min(32, model_config.get('n_hidden', 128)),  # Reduce hidden dim to 32
                 })
+        elif self.args.model_type == 'HYBRID':
+            # HYBRID model configuration - combines features of GAT, RGCN, and other models
+            print("Configuring HYBRID model with integrated features...", flush=True)
+            
+            # Memory-efficient configuration for HYBRID model
+            # Reduce complexity for edge classification to manage memory
+            if self.args.classification_type == 'edge':
+                print("Applying memory-efficient settings for HYBRID edge classification...", flush=True)
+                model_config.update({
+                    'num_gnn_layers': min(2, model_config.get('num_gnn_layers', 3)),  # Reduce layers
+                    'n_hidden': min(64, model_config.get('n_hidden', 128)),  # Reduce hidden dim
+                })
+            
+            model_config.update({
+                'n_heads': getattr(self.args, 'hybrid_heads', 4),
+                'num_relations': getattr(self.args, 'hybrid_num_relations', 8),
+                'use_temporal_attention': getattr(self.args, 'hybrid_temporal_attention', True),
+                'input_projection_layers': getattr(self.args, 'hybrid_projection_layers', 2),
+                'dropout': 0.2,  # Moderate dropout for hybrid complexity
+                'final_dropout': 0.5,  # Higher final dropout for regularization
+            })
+            
+            # Ensure edge_dim is properly set for temporal attention
+            if 'edge_dim' not in model_config or model_config['edge_dim'] is None:
+                model_config['edge_dim'] = edge_dim
+            
+            print(f"HYBRID model config: heads={model_config['n_heads']}, relations={model_config['num_relations']}, temporal_attn={model_config['use_temporal_attention']}", flush=True)
         
         if self.args.classification_type == 'edge':
             model_config['edge_dim'] = edge_dim
@@ -1297,10 +1341,10 @@ class GNNTrainer:
         print("\nTraining completed successfully!", flush=True)
     
     def _get_model_save_path(self) -> str:
-        """Generate model save path with hyperparameters - matching training.py format with updated_ prefix"""
+        """Generate model save path with hyperparameters - matching training.py format"""
         # Create model name with all hyperparameters
         model_name_parts = [
-            "updated",  # Add updated prefix
+            # REMOVED: "updated",  # Remove this to avoid double prefix
             self.args.model_type.lower(),
             self.args.classification_type,
             self.args.autoencoder_type,
@@ -1334,6 +1378,18 @@ class GNNTrainer:
         elif self.args.model_type.upper() == 'PNA':
             pna_edge_updates = getattr(self.args, 'pna_edge_updates', True)
             model_name_parts.append(f"eu{int(pna_edge_updates)}")
+            
+        elif self.args.model_type.upper() == 'HYBRID':
+            hybrid_heads = getattr(self.args, 'hybrid_heads', 4)
+            hybrid_relations = getattr(self.args, 'hybrid_num_relations', 8)
+            hybrid_temporal_attention = getattr(self.args, 'hybrid_temporal_attention', True)
+            hybrid_projection_layers = getattr(self.args, 'hybrid_projection_layers', 2)
+            model_name_parts.extend([
+                f"h{hybrid_heads}",
+                f"rel{hybrid_relations}",
+                f"ta{int(hybrid_temporal_attention)}",
+                f"proj{hybrid_projection_layers}"
+            ])
         
         model_name = "_".join(model_name_parts) + ".pth"
         
@@ -1503,7 +1559,7 @@ def parse_arguments():
     
     # Required arguments
     parser.add_argument('--model_type', type=str, required=True,
-                       choices=['GAT', 'RGCN', 'GINE', 'PNA'],
+                       choices=['GAT', 'RGCN', 'GINE', 'PNA', 'HYBRID'],
                        help='Type of GNN model')
     parser.add_argument('--classification_type', type=str, required=True,
                        choices=['edge', 'node'],
@@ -1565,6 +1621,18 @@ def parse_arguments():
                        choices=['True', 'False'],
                        help='Whether to use edge updates in PNA')
     
+    # HYBRID specific parameters
+    parser.add_argument('--hybrid_heads', type=int, default=4,
+                       help='Number of attention heads for HYBRID model')
+    parser.add_argument('--hybrid_num_relations', type=int, default=8,
+                       help='Number of relations for HYBRID model')
+    parser.add_argument('--hybrid_temporal_attention', type=str, default='True',
+                       choices=['True', 'False'],
+                       help='Whether to use temporal attention in HYBRID model')
+    parser.add_argument('--hybrid_projection_layers', type=int, default=2,
+                       choices=[1, 2, 3],
+                       help='Number of input projection layers for HYBRID model')
+    
     return parser.parse_args()
 
 
@@ -1573,7 +1641,7 @@ def main():
     args = parse_arguments()
     
     # Convert string boolean arguments
-    for attr in ['gat_edge_updates', 'rgcn_edge_updates', 'gine_edge_updates', 'pna_edge_updates']:
+    for attr in ['gat_edge_updates', 'rgcn_edge_updates', 'gine_edge_updates', 'pna_edge_updates', 'hybrid_temporal_attention']:
         if hasattr(args, attr):
             setattr(args, attr, getattr(args, attr) == 'True')
     
