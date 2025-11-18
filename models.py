@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn import Linear, Dropout
-from torch_geometric.nn import GATConv, GCNConv, RGCNConv, PNAConv
+from torch_geometric.nn import GATConv, GCNConv, RGCNConv, PNAConv, GINEConv
 from torch_geometric.nn import BatchNorm, global_mean_pool, global_max_pool
 from torch_geometric.data import Data, Batch
 import logging
@@ -106,6 +106,7 @@ class GINNodeClassifier(BaseNodeGNN):
     """
     Graph Isomorphism Network for Node-level Money Laundering Detection
     Based on GIN architecture adapted for node classification
+    Uses GINEConv to handle edge features from transactions
     """
     
     def __init__(self, num_features: int = 16, n_classes: int = 2, n_hidden: int = 100,
@@ -119,33 +120,22 @@ class GINNodeClassifier(BaseNodeGNN):
         self.edge_dim = edge_dim
 
         self.node_emb = nn.Linear(num_features, n_hidden)
-        # Only create edge embedding if edge_dim > 0
+        # Create edge embedding
         if edge_dim > 0:
             self.edge_emb = nn.Linear(edge_dim, n_hidden)
         else:
             self.edge_emb = None
 
-        from torch_geometric.nn import GINEConv, GINConv
         self.convs = nn.ModuleList()
         self.batch_norms = nn.ModuleList()
         
         for _ in range(self.num_gnn_layers):
-            # For node classification, prefer GINConv (no edge features) for simplicity
-            # Only use GINEConv if edge features are specifically required
-            if edge_dim > 0 and hasattr(self, 'use_edge_features') and self.use_edge_features:
-                # Use GINEConv for edge features (only when explicitly requested)
-                conv = GINEConv(nn.Sequential(
-                    nn.Linear(self.n_hidden, self.n_hidden), 
-                    nn.ReLU(), 
-                    nn.Linear(self.n_hidden, self.n_hidden)
-                    ), edge_dim=self.n_hidden)
-            else:
-                # Use regular GINConv for node classification (default)
-                conv = GINConv(nn.Sequential(
-                    nn.Linear(self.n_hidden, self.n_hidden), 
-                    nn.ReLU(), 
-                    nn.Linear(self.n_hidden, self.n_hidden)
-                    ))
+            # Use GINEConv to handle edge features from transaction data
+            conv = GINEConv(nn.Sequential(
+                nn.Linear(self.n_hidden, self.n_hidden), 
+                nn.ReLU(), 
+                nn.Linear(self.n_hidden, self.n_hidden)
+            ), edge_dim=self.n_hidden)
             self.convs.append(conv)
             self.batch_norms.append(BatchNorm(n_hidden))
 
@@ -159,7 +149,7 @@ class GINNodeClassifier(BaseNodeGNN):
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor, 
                 edge_attr: Optional[torch.Tensor] = None, 
                 batch: Optional[torch.Tensor] = None):
-        """Forward pass for node classification"""
+        """Forward pass for node classification with edge features"""
         # Input validation
         if x is None:
             raise ValueError("Input node features (x) cannot be None")
@@ -168,23 +158,18 @@ class GINNodeClassifier(BaseNodeGNN):
             
         x = self.node_emb(x)
         
-        # For node classification, we use GINConv by default (no edge attributes needed)
+        # Process edge attributes
+        if edge_attr is not None and self.edge_emb is not None:
+            edge_attr = self.edge_emb(edge_attr)
+        else:
+            # Create default edge attributes if missing
+            num_edges = edge_index.size(1)
+            edge_attr = torch.zeros(num_edges, self.n_hidden, 
+                                  device=x.device, dtype=x.dtype)
+        
+        # Apply GINEConv layers with edge features
         for i in range(self.num_gnn_layers):
-            # Check if this layer needs edge attributes
-            if hasattr(self.convs[i], 'edge_dim'):
-                # This is GINEConv - requires edge attributes
-                if edge_attr is None:
-                    # Create dummy edge attributes of the right size
-                    num_edges = edge_index.size(1)
-                    edge_attr = torch.zeros(num_edges, self.n_hidden, 
-                                          device=x.device, dtype=x.dtype)
-                elif self.edge_emb is not None:
-                    edge_attr = self.edge_emb(edge_attr)
-                x_conv = self.convs[i](x, edge_index, edge_attr)
-            else:
-                # This is GINConv - no edge attributes needed
-                x_conv = self.convs[i](x, edge_index)
-            
+            x_conv = self.convs[i](x, edge_index, edge_attr)
             # Apply batch norm and residual connection
             x = (x + F.relu(self.batch_norms[i](x_conv))) / 2
 
@@ -258,15 +243,18 @@ class RGCNNodeClassifier(BaseNodeGNN):
 class PNANodeClassifier(BaseNodeGNN):
     """
     Principal Neighbourhood Aggregation for Node-level Money Laundering Detection
+    Uses edge features to enhance neighborhood aggregation
     """
     
     def __init__(self, num_features: int = 16, n_classes: int = 2, n_hidden: int = 100,
                  num_gnn_layers: int = 3, deg: Optional[torch.Tensor] = None,
-                 dropout: float = 0.2, final_dropout: float = 0.5, edge_updates: bool = True):
+                 dropout: float = 0.2, final_dropout: float = 0.5, edge_dim: int = 19,
+                 edge_updates: bool = True):
         super().__init__(num_features, n_classes, n_hidden, num_gnn_layers, dropout, final_dropout)
         
-        # Store edge_updates for compatibility (not used in node classifier)
+        # Store edge_updates and edge_dim
         self.edge_updates = edge_updates
+        self.edge_dim = edge_dim
         
         # Ensure hidden dimension is divisible by 5 (PNA requirement)
         self.n_hidden = int((n_hidden // 5) * 5)
@@ -284,6 +272,12 @@ class PNANodeClassifier(BaseNodeGNN):
         # Node embedding
         self.node_emb = Linear(num_features, self.n_hidden)
         
+        # Edge embedding if edge features are available
+        if edge_dim > 0:
+            self.edge_emb = Linear(edge_dim, self.n_hidden)
+        else:
+            self.edge_emb = None
+        
         # PNA layers
         self.convs = nn.ModuleList()
         self.batch_norms = nn.ModuleList()
@@ -298,7 +292,8 @@ class PNANodeClassifier(BaseNodeGNN):
                 towers=5,
                 pre_layers=1,
                 post_layers=1,
-                divide_input=False
+                divide_input=False,
+                edge_dim=self.n_hidden if edge_dim > 0 else None
             )
             self.convs.append(conv)
             self.batch_norms.append(BatchNorm(self.n_hidden))
@@ -317,13 +312,25 @@ class PNANodeClassifier(BaseNodeGNN):
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor, 
                 edge_attr: Optional[torch.Tensor] = None, 
                 batch: Optional[torch.Tensor] = None):
-        """Forward pass for node classification"""
+        """Forward pass for node classification with edge features"""
         # Node embedding
         x = self.node_emb(x)
         
-        # PNA layers with residual connections
+        # Process edge attributes if available
+        if edge_attr is not None and self.edge_emb is not None:
+            edge_attr = self.edge_emb(edge_attr)
+        elif self.edge_emb is not None:
+            # Create default edge attributes if missing
+            num_edges = edge_index.size(1)
+            edge_attr = torch.zeros(num_edges, self.n_hidden, 
+                                  device=x.device, dtype=x.dtype)
+        
+        # PNA layers with residual connections and edge features
         for i in range(self.num_gnn_layers):
-            x_new = self.convs[i](x, edge_index)
+            if self.edge_emb is not None:
+                x_new = self.convs[i](x, edge_index, edge_attr)
+            else:
+                x_new = self.convs[i](x, edge_index)
             x_new = F.relu(self.batch_norms[i](x_new))
             x = x + x_new if i > 0 else x_new
             x = F.dropout(x, p=self.dropout, training=self.training)
@@ -353,7 +360,6 @@ def create_model(model_type: str, task_type: str, **kwargs):
         ('GAT', 'node'): GATNodeClassifier,
         ('RGCN', 'node'): RGCNNodeClassifier,
         ('PNA', 'node'): PNANodeClassifier,
-        ('HYBRID', 'node'): HybridAdvancedNodeClassifier,  # New hybrid model
     }
     
     key = (model_type.upper(), task_type.lower())

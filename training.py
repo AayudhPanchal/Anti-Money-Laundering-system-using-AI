@@ -29,14 +29,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch_geometric.data import Data
 from torch_geometric.utils import degree
-from torch_geometric.nn import (
-    GATConv,
-    GINConv,
-    RGCNConv,
-    PNAConv,
-    global_add_pool,
-    global_mean_pool
-)
+from models import create_model
 
 import pandas as pd
 import numpy as np
@@ -253,172 +246,10 @@ class EarlyStopping:
 
 
 # =============================================================================
-# GNN Model Definitions
+# GNN Models are imported from models.py using superior architectures
 # =============================================================================
-
-class GATModel(nn.Module):
-    """Graph Attention Network for Node Classification with Edge Features"""
-
-    def __init__(self, num_features, n_classes, n_hidden, num_gnn_layers, n_heads,
-                 dropout, final_dropout, edge_dim=None, **kwargs):
-        super(GATModel, self).__init__()
-
-        self.convs = nn.ModuleList()
-        # First layer: can use edge features if provided
-        # MEMORY OPTIMIZATION: Use concat=False to reduce memory during attention
-        self.convs.append(GATConv(num_features, n_hidden, heads=n_heads, dropout=dropout, 
-                                   edge_dim=edge_dim, concat=False))
-
-        for _ in range(num_gnn_layers - 2):
-            self.convs.append(GATConv(n_hidden, n_hidden, heads=n_heads, dropout=dropout, 
-                                      edge_dim=edge_dim, concat=False))
-
-        self.convs.append(GATConv(n_hidden, n_hidden, heads=1, dropout=dropout, 
-                                  edge_dim=edge_dim, concat=False))
-
-        self.fc1 = nn.Linear(n_hidden, n_hidden)
-        self.fc2 = nn.Linear(n_hidden, n_classes)
-        self.final_dropout = nn.Dropout(final_dropout)
-
-    def forward(self, x, edge_index, edge_attr=None, **kwargs):
-        for conv in self.convs[:-1]:
-            x = conv(x, edge_index, edge_attr=edge_attr)
-            x = F.elu(x)
-        x = self.convs[-1](x, edge_index, edge_attr=edge_attr)
-
-        x = F.elu(self.fc1(x))
-        x = self.final_dropout(x)
-        x = self.fc2(x)
-        return x
-
-
-class GINEModel(nn.Module):
-    """Graph Isomorphism Network for Node Classification"""
-
-    def __init__(self, num_features, n_classes, n_hidden, num_gnn_layers,
-                 dropout, final_dropout, **kwargs):
-        super(GINEModel, self).__init__()
-
-        self.convs = nn.ModuleList()
-        self.convs.append(GINConv(
-            nn.Sequential(
-                nn.Linear(num_features, n_hidden),
-                nn.ReLU(),
-                nn.Linear(n_hidden, n_hidden)
-            )
-        ))
-
-        for _ in range(num_gnn_layers - 1):
-            self.convs.append(GINConv(
-                nn.Sequential(
-                    nn.Linear(n_hidden, n_hidden),
-                    nn.ReLU(),
-                    nn.Linear(n_hidden, n_hidden)
-                )
-            ))
-
-        self.fc1 = nn.Linear(n_hidden, n_hidden)
-        self.fc2 = nn.Linear(n_hidden, n_classes)
-        self.final_dropout = nn.Dropout(final_dropout)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x, edge_index, **kwargs):
-        for conv in self.convs:
-            x = conv(x, edge_index)
-            x = F.relu(x)
-            x = self.dropout(x)
-
-        x = F.relu(self.fc1(x))
-        x = self.final_dropout(x)
-        x = self.fc2(x)
-        return x
-
-
-class PNAModel(nn.Module):
-    """Principal Neighbourhood Aggregation Network for Node Classification"""
-
-    def __init__(self, num_features, n_classes, n_hidden, num_gnn_layers,
-                 dropout, final_dropout, deg, aggregators, scalers, **kwargs):
-        super(PNAModel, self).__init__()
-
-        self.convs = nn.ModuleList()
-        self.convs.append(PNAConv(
-            num_features, n_hidden,
-            aggregators=aggregators,
-            scalers=scalers,
-            deg=deg,
-            post_layers=1
-        ))
-
-        for _ in range(num_gnn_layers - 1):
-            self.convs.append(PNAConv(
-                n_hidden, n_hidden,
-                aggregators=aggregators,
-                scalers=scalers,
-                deg=deg,
-                post_layers=1
-            ))
-
-        self.fc1 = nn.Linear(n_hidden, n_hidden)
-        self.fc2 = nn.Linear(n_hidden, n_classes)
-        self.final_dropout = nn.Dropout(final_dropout)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x, edge_index, **kwargs):
-        for conv in self.convs:
-            x = conv(x, edge_index)
-            x = F.relu(x)
-            x = self.dropout(x)
-
-        x = F.relu(self.fc1(x))
-        x = self.final_dropout(x)
-        x = self.fc2(x)
-        return x
-
-
-class RGCNModel(nn.Module):
-    """Relational Graph Convolutional Network for Node Classification"""
-
-    def __init__(self, num_features, n_classes, n_hidden, num_gnn_layers,
-                 num_relations, n_bases, dropout, final_dropout, **kwargs):
-        super(RGCNModel, self).__init__()
-
-        self.convs = nn.ModuleList()
-        self.convs.append(RGCNConv(num_features, n_hidden, num_relations, num_bases=n_bases))
-
-        for _ in range(num_gnn_layers - 1):
-            self.convs.append(RGCNConv(n_hidden, n_hidden, num_relations, num_bases=n_bases))
-
-        self.fc1 = nn.Linear(n_hidden, n_hidden)
-        self.fc2 = nn.Linear(n_hidden, n_classes)
-        self.final_dropout = nn.Dropout(final_dropout)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x, edge_index, edge_type, **kwargs):
-        for conv in self.convs:
-            x = conv(x, edge_index, edge_type)
-            x = F.relu(x)
-            x = self.dropout(x)
-
-        x = F.relu(self.fc1(x))
-        x = self.final_dropout(x)
-        x = self.fc2(x)
-        return x
-
-
-def create_model(model_type, classification_type, **kwargs):
-    """Factory function to create GNN models"""
-    if classification_type == 'node':
-        if model_type == 'GAT':
-            return GATModel(**kwargs)
-        elif model_type == 'GINE':
-            return GINEModel(**kwargs)
-        elif model_type == 'PNA':
-            return PNAModel(**kwargs)
-        elif model_type == 'RGCN':
-            return RGCNModel(**kwargs)
-
-    raise ValueError(f"Unknown model_type or classification_type: {model_type}, {classification_type}")
+# Models include batch normalization, residual connections, and proper edge feature handling
+# Available models: GATNodeClassifier, GINNodeClassifier, RGCNNodeClassifier, PNANodeClassifier
 
 
 # =============================================================================
@@ -821,13 +652,11 @@ def train_epoch(model, data, optimizer, criterion, model_type, gradient_clip=1.0
     # MEMORY OPTIMIZATION: Use torch.no_grad() context for inference on non-training nodes
     # and enable gradient checkpointing if available
     try:
-        # Forward pass on full graph (model-specific)
+        # Forward pass on full graph with edge features
         edge_attr = data.edge_attr if hasattr(data, 'edge_attr') else None
         
-        if model_type == 'RGCN':
-            logits = model(data.x, data.edge_index, edge_type=data.edge_type)
-        else:
-            logits = model(data.x, data.edge_index, edge_attr=edge_attr)
+        # All models now use unified interface with edge_attr
+        logits = model(data.x, data.edge_index, edge_attr=edge_attr)
 
         # Compute loss only on training nodes
         loss = criterion(logits[data.train_mask], data.y[data.train_mask])
@@ -876,13 +705,11 @@ def evaluate(model, data, mask, criterion, model_type):
     if mask.sum() == 0:
         raise ValueError("Evaluation mask is empty!")
 
-    # Forward pass on full graph (model-specific)
+    # Forward pass on full graph with edge features
     edge_attr = data.edge_attr if hasattr(data, 'edge_attr') else None
     
-    if model_type == 'RGCN':
-        logits = model(data.x, data.edge_index, edge_type=data.edge_type)
-    else:
-        logits = model(data.x, data.edge_index, edge_attr=edge_attr)
+    # All models now use unified interface with edge_attr
+    logits = model(data.x, data.edge_index, edge_attr=edge_attr)
 
     # Get subset for evaluation
     logits_subset = logits[mask]
@@ -1054,6 +881,11 @@ def main():
     print("BUILDING MODEL", flush=True)
     print(f"{'='*80}", flush=True)
 
+    # Add edge_dim for all models that need it
+    edge_dim = 0
+    if hasattr(data, 'edge_attr') and data.edge_attr is not None:
+        edge_dim = data.edge_attr.shape[1]
+    
     model_kwargs = {
         'num_features': data.num_features,
         'n_classes': 2,
@@ -1061,32 +893,25 @@ def main():
         'num_gnn_layers': args.num_layers,
         'dropout': args.dropout,
         'final_dropout': args.final_dropout,
+        'edge_dim': edge_dim,  # Pass edge_dim to all models
     }
 
     if args.model_type == 'GAT':
         model_kwargs['n_heads'] = args.n_heads
-        # Add edge dimension if edge features are present
-        if hasattr(data, 'edge_attr') and data.edge_attr is not None:
-            model_kwargs['edge_dim'] = data.edge_attr.shape[1]
-            print(f"  Model: GAT with {args.n_heads} attention heads and {model_kwargs['edge_dim']} edge features", flush=True)
-        else:
-            print(f"  Model: GAT with {args.n_heads} attention heads (no edge features)", flush=True)
+        print(f"  Model: GAT with {args.n_heads} attention heads and {edge_dim} edge features", flush=True)
 
     elif args.model_type == 'GINE':
-        print(f"  Model: GINE (Graph Isomorphism Network)", flush=True)
+        print(f"  Model: GINE (Graph Isomorphism Network) with {edge_dim} edge features", flush=True)
 
     elif args.model_type == 'PNA':
-        model_kwargs['aggregators'] = ['mean', 'min', 'max', 'std']
-        model_kwargs['scalers'] = ['identity', 'amplification', 'attenuation']
         model_kwargs['deg'] = data.deg
-        print(f"  Model: PNA (Principal Neighbourhood Aggregation)", flush=True)
+        print(f"  Model: PNA (Principal Neighbourhood Aggregation) with {edge_dim} edge features", flush=True)
         print(f"  ✓ Using degree histogram with {len(data.deg)} bins", flush=True)
 
     elif args.model_type == 'RGCN':
         model_kwargs['num_relations'] = data.num_relations
         model_kwargs['n_bases'] = min(args.n_bases, data.num_relations)
-        print(f"  Model: RGCN with {data.num_relations} relations, {model_kwargs['n_bases']} bases", flush=True)
-        # Note: rgcn_num_relations parameter is for config string only, actual relations come from data
+        print(f"  Model: RGCN with {data.num_relations} relations, {model_kwargs['n_bases']} bases, {edge_dim} edge features", flush=True)
 
     try:
         model = create_model(args.model_type, 'node', **model_kwargs)
