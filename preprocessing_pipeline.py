@@ -1,7 +1,7 @@
 CONFIG = {
     # Dataset Configuration
     'dataset_path': 'IBM/Small/HI-Small_Trans.csv',  # Relative to ./Datasets/
-    'classification_type': 'edge',  # 'edge' or 'node'
+    'classification_type': 'node',  # 'edge' or 'node'
     
     # Feature Engineering Configuration
     'use_vectorized': True,  # Use vectorized feature engineering for speed
@@ -17,8 +17,8 @@ CONFIG = {
     
     # Column mapping (for compatibility)
     'columns': {
-        'sender': 'From Bank',
-        'receiver': 'To Bank', 
+        'sender': 'Account',      # Changed from 'From Bank' to track accounts, not banks
+        'receiver': 'Account.1',  # Changed from 'To Bank' to track accounts, not banks
         'amount': 'Amount Paid',
         'timestamp': 'Timestamp',
         'target': 'Is Laundering'
@@ -102,8 +102,9 @@ def load_and_validate_dataset():
     # Basic data validation
     print(f"\nData Summary:", flush = True)
     print(f"   Total transactions: {len(df):,}", flush = True)
-    print(f"   Unique senders: {df['From Bank'].nunique():,}", flush = True)
-    print(f"   Unique receivers: {df['To Bank'].nunique():,}", flush = True)
+    print(f"   Unique senders (Account): {df['Account'].nunique():,}", flush = True)
+    print(f"   Unique receivers (Account.1): {df['Account.1'].nunique():,}", flush = True)
+    print(f"   Total unique accounts: {pd.concat([df['Account'], df['Account.1']]).nunique():,}", flush = True)
     print(f"   Date range: {df['Timestamp'].min()} to {df['Timestamp'].max()}", flush = True)
     
     # Target distribution
@@ -131,8 +132,8 @@ def clean_and_preprocess_data(df):
     print("   Handling missing values...", flush = True)
     initial_rows = len(df_clean)
     
-    # Remove rows with missing critical columns
-    critical_cols = ['From Bank', 'To Bank', 'Amount Paid', 'Timestamp']
+    # Remove rows with missing critical columns (use CONFIG columns)
+    critical_cols = ['Account', 'Account.1', 'Amount Paid', 'Timestamp']
     
     df_clean = df_clean.dropna(subset=critical_cols)
     
@@ -156,10 +157,16 @@ def clean_and_preprocess_data(df):
     # Remove negative amounts and zeros
     df_clean = df_clean[df_clean['Amount Paid'] > 0]
     
-    # 4. Clean bank/institution names
-    print("   Standardizing institution names...", flush = True)
-    df_clean['From Bank'] = df_clean['From Bank'].astype(str).str.strip().str.upper()
-    df_clean['To Bank'] = df_clean['To Bank'].astype(str).str.strip().str.upper()
+    # 4. Clean account IDs (keep as-is, they are hex strings)
+    print("   Standardizing account IDs...", flush = True)
+    df_clean['Account'] = df_clean['Account'].astype(str).str.strip()
+    df_clean['Account.1'] = df_clean['Account.1'].astype(str).str.strip()
+    
+    # Also clean bank names if they exist
+    if 'From Bank' in df_clean.columns:
+        df_clean['From Bank'] = df_clean['From Bank'].astype(str).str.strip().str.upper()
+    if 'To Bank' in df_clean.columns:
+        df_clean['To Bank'] = df_clean['To Bank'].astype(str).str.strip().str.upper()
     
     # 5. Handle target variable
     if 'Is Laundering' in df_clean.columns:
@@ -170,11 +177,11 @@ def clean_and_preprocess_data(df):
     
     print(f"Data cleaning completed!", flush = True)
     print(f"   Final dataset size: {len(df_clean):,} transactions", flush = True)
-    unique_institutions = pd.concat([
-        df_clean['From Bank'], 
-        df_clean['To Bank']
+    unique_accounts = pd.concat([
+        df_clean['Account'], 
+        df_clean['Account.1']
     ]).nunique()
-    print(f"   Unique institutions: {unique_institutions:,}", flush = True)
+    print(f"   Unique accounts: {unique_accounts:,}", flush = True)
     
     return df_clean
 
@@ -186,10 +193,14 @@ df_clean = clean_and_preprocess_data(df)
 class VectorizedFeatureEngineer:
     """Highly optimized vectorized feature engineering for large datasets"""
     
-    def __init__(self, df):
+    def __init__(self, df, config):
         self.df = df.copy()
+        self.config = config
+        self.cols = config['columns']
         self.feature_count = 0
         print(f"Initialized VectorizedFeatureEngineer with {len(df):,} transactions", flush = True)
+        print(f"   Using sender column: {self.cols['sender']}", flush = True)
+        print(f"   Using receiver column: {self.cols['receiver']}", flush = True)
     
     def create_temporal_features_vectorized(self):
         """Vectorized temporal features - 10x faster than loops"""
@@ -234,14 +245,14 @@ class VectorizedFeatureEngineer:
         self.df['hour_of_year'] = (self.df['dayofyear'] * 24 + self.df['hour']).astype(np.uint16)
         
         # Account age calculation (vectorized)
-        account_first_txn = self.df.groupby('From Bank')['Timestamp'].transform('min')
+        account_first_txn = self.df.groupby(self.cols['sender'])[self.cols['timestamp']].transform('min')
         self.df['account_age_days'] = (account_first_txn - min_time).dt.days.astype(np.uint16)
         self.df['is_new_account'] = (self.df['account_age_days'] <= 30).astype(np.uint8)
         self.df['is_very_new_account'] = (self.df['account_age_days'] <= 7).astype(np.uint8)
         
         # Time differences between transactions (vectorized)
-        self.df = self.df.sort_values(['From Bank', 'Timestamp']).reset_index(drop=True)
-        time_diff = self.df.groupby('From Bank')['Timestamp'].diff().dt.total_seconds().fillna(np.inf)
+        self.df = self.df.sort_values([self.cols['sender'], self.cols['timestamp']]).reset_index(drop=True)
+        time_diff = self.df.groupby(self.cols['sender'])[self.cols['timestamp']].diff().dt.total_seconds().fillna(np.inf)
         
         self.df['time_diff_minutes'] = (time_diff / 60).astype(np.float32)
         self.df['time_diff_hours'] = (time_diff / 3600).astype(np.float32)
@@ -254,12 +265,12 @@ class VectorizedFeatureEngineer:
         self.df['after_dormancy'] = (self.df['time_diff_hours'] > 24*7).astype(np.uint8)
         
         # Daily frequency calculation (optimized)
-        daily_counts = self.df.groupby(['From Bank', self.df['Timestamp'].dt.date]).size()
-        freq_stats = daily_counts.groupby('From Bank').agg(['mean', 'max', 'std']).round(2)
+        daily_counts = self.df.groupby([self.cols['sender'], self.df[self.cols['timestamp']].dt.date]).size()
+        freq_stats = daily_counts.groupby(self.cols['sender']).agg(['mean', 'max', 'std']).round(2)
         freq_stats.columns = ['avg_daily_frequency', 'max_daily_frequency', 'daily_freq_std']
         freq_stats = freq_stats.fillna(0)
         
-        self.df = self.df.merge(freq_stats, left_on='From Bank', right_index=True, how='left')
+        self.df = self.df.merge(freq_stats, left_on=self.cols['sender'], right_index=True, how='left')
         freq_cols = ['avg_daily_frequency', 'max_daily_frequency', 'daily_freq_std']
         for col in freq_cols:
             if col in self.df.columns:
@@ -305,12 +316,12 @@ class VectorizedFeatureEngineer:
                                         (self.df['Amount Paid'] <= q90)).astype(np.uint8)
         
         # Optimized outgoing statistics (single groupby)
-        out_stats = self.df.groupby('From Bank')['Amount Paid'].agg([
+        out_stats = self.df.groupby(self.cols['sender'])[self.cols['amount']].agg([
             'count', 'sum', 'mean', 'std', 'min', 'max'
         ]).round(2).fillna(0)
         out_stats.columns = ['out_count', 'out_sum', 'out_mean', 'out_std', 'out_min', 'out_max']
         
-        self.df = self.df.merge(out_stats, left_on='From Bank', right_index=True, how='left')
+        self.df = self.df.merge(out_stats, left_on=self.cols['sender'], right_index=True, how='left')
         
         # Vectorized diversity metrics
         self.df['amount_diversity'] = (self.df['out_std'] / (self.df['out_mean'] + 1e-8)).fillna(0)
@@ -346,7 +357,7 @@ class VectorizedFeatureEngineer:
         start_time = time.time()
         
         # Vectorized self-transaction detection
-        self.df['is_self_transaction'] = (self.df['From Bank'] == self.df['To Bank']).astype(np.uint8)
+        self.df['is_self_transaction'] = (self.df[self.cols['sender']] == self.df[self.cols['receiver']]).astype(np.uint8)
         
         # Payment format risk (vectorized)
         if 'Payment Format' in self.df.columns:
@@ -374,6 +385,12 @@ class VectorizedFeatureEngineer:
     
     def create_intelligent_aml_features_vectorized(self):
         """Create intelligent AML-specific features for edge (transaction) classification"""
+        # SKIPPED: Edge-level AML features not needed for node classification
+        print("Skipping edge-level AML features (node classification mode)...", flush = True)
+        return self
+    
+    def create_intelligent_aml_features_vectorized_DISABLED(self):
+        """DISABLED: Create intelligent AML-specific features for edge (transaction) classification"""
         print("Creating intelligent AML-specific edge features...", flush = True)
         start_time = time.time()
         
@@ -387,9 +404,9 @@ class VectorizedFeatureEngineer:
                                             (self.df['Amount Paid'] < 5000)).astype(np.uint8)
         
         # Cumulative structuring detection (per sender per day)
-        daily_sender_totals = self.df.groupby(['From Bank', self.df['Timestamp'].dt.date])['Amount Paid'].sum()
+        daily_sender_totals = self.df.groupby([self.cols['sender'], self.df[self.cols['timestamp']].dt.date])[self.cols['amount']].sum()
         self.df['daily_sender_total'] = self.df.apply(
-            lambda row: daily_sender_totals.get((row['From Bank'], row['Timestamp'].date()), 0), axis=1
+            lambda row: daily_sender_totals.get((row[self.cols['sender']], row[self.cols['timestamp']].date()), 0), axis=1
         ).astype(np.float32)
         
         self.df['potential_structuring'] = ((self.df['daily_sender_total'] >= 9000) & 
@@ -399,9 +416,9 @@ class VectorizedFeatureEngineer:
         # High-frequency transaction patterns
         
         # Transaction velocity (transactions per hour for this sender)
-        hourly_counts = self.df.groupby(['From Bank', self.df['Timestamp'].dt.floor('h')]).size()
+        hourly_counts = self.df.groupby([self.cols['sender'], self.df[self.cols['timestamp']].dt.floor('h')]).size()
         self.df['hourly_velocity'] = self.df.apply(
-            lambda row: hourly_counts.get((row['From Bank'], row['Timestamp'].floor('h')), 0), axis=1
+            lambda row: hourly_counts.get((row[self.cols['sender']], row[self.cols['timestamp']].floor('h')), 0), axis=1
         ).astype(np.uint8)
         
         self.df['high_velocity_pattern'] = (self.df['hourly_velocity'] >= 5).astype(np.uint8)
@@ -524,6 +541,13 @@ class VectorizedFeatureEngineer:
     
     def create_network_features_vectorized(self, max_nodes=10000):
         """Optimized network features with smart sampling"""
+        # SKIPPED: Edge-level network features not needed for node classification
+        # Node-level network features will be computed later in ParallelNodeFeatureEngineer
+        print("Skipping edge-level network features (node classification mode)...", flush = True)
+        return self
+    
+    def create_network_features_vectorized_DISABLED(self, max_nodes=10000):
+        """DISABLED: Optimized network features with smart sampling"""
         print("Creating network features (vectorized)...", flush = True)
         start_time = time.time()
         
@@ -623,6 +647,12 @@ class VectorizedFeatureEngineer:
     
     def create_flow_features_vectorized(self):
         """Vectorized flow-based features"""
+        # SKIPPED: Edge-level flow features not needed for node classification
+        print("Skipping edge-level flow features (node classification mode)...", flush = True)
+        return self
+    
+    def create_flow_features_vectorized_DISABLED(self):
+        """DISABLED: Vectorized flow-based features"""
         print("Creating flow features (vectorized)...", flush = True)
         start_time = time.time()
         
@@ -680,6 +710,12 @@ class VectorizedFeatureEngineer:
     
     def create_aggregated_features_vectorized(self):
         """Vectorized aggregated behavioral features"""
+        # SKIPPED: Edge-level aggregated features not needed for node classification
+        print("Skipping edge-level aggregated features (node classification mode)...", flush = True)
+        return self
+    
+    def create_aggregated_features_vectorized_DISABLED(self):
+        """DISABLED: Vectorized aggregated behavioral features"""
         print("Creating aggregated features (vectorized)...", flush = True)
         start_time = time.time()
         
@@ -738,6 +774,12 @@ class VectorizedFeatureEngineer:
     
     def create_edge_types_vectorized(self):
         """Vectorized edge type creation"""
+        # SKIPPED: Edge types not needed for node classification
+        print("Skipping edge type classification (node classification mode)...", flush = True)
+        return self
+    
+    def create_edge_types_vectorized_DISABLED(self):
+        """DISABLED: Vectorized edge type creation"""
         print("Creating edge types (vectorized)...", flush = True)
         start_time = time.time()
         
@@ -1022,92 +1064,86 @@ class ParallelNodeFeatureEngineer:
         return node_df.reset_index()
 
 def process_node_chunk_for_aml_features(args):
-    """Process a chunk of nodes for AML features - designed for multiprocessing"""
+    """OPTIMIZED: Process a chunk of nodes for AML features - vectorized within chunk"""
     node_chunk, df_chunk, cols = args
     
     results = {}
     
+    # Pre-filter and index for faster lookups
+    df_out = df_chunk[df_chunk[cols['sender']].isin(node_chunk)]
+    df_in = df_chunk[df_chunk[cols['receiver']].isin(node_chunk)]
+    
+    # Convert timestamps once
+    df_chunk_ts = df_chunk.copy()
+    df_chunk_ts['_timestamp_dt'] = pd.to_datetime(df_chunk_ts[cols['timestamp']])
+    df_chunk_ts['_hour'] = df_chunk_ts['_timestamp_dt'].dt.hour
+    df_chunk_ts['_dayofweek'] = df_chunk_ts['_timestamp_dt'].dt.dayofweek
+    
     for node in node_chunk:
-        # Get transactions for this node
-        outgoing_txns = df_chunk[df_chunk[cols['sender']] == node]
-        incoming_txns = df_chunk[df_chunk[cols['receiver']] == node]
-        all_node_txns = df_chunk[(df_chunk[cols['sender']] == node) | (df_chunk[cols['receiver']] == node)]
+        # Get transactions for this node (using pre-filtered dataframes)
+        outgoing_txns = df_out[df_out[cols['sender']] == node]
+        incoming_txns = df_in[df_in[cols['receiver']] == node]
+        all_node_txns = df_chunk_ts[(df_chunk_ts[cols['sender']] == node) | (df_chunk_ts[cols['receiver']] == node)]
         
         features = {}
         
-        # === COMPLEX AML FEATURES (hard to vectorize) ===
+        # === STREAMLINED AML FEATURES ===
         
-        # Structuring patterns
+        # Structuring patterns (vectorized)
         if len(outgoing_txns) > 0:
-            just_under_10k = outgoing_txns[
-                (outgoing_txns[cols['amount']] >= 9000) & 
-                (outgoing_txns[cols['amount']] < 10000)
-            ]
-            features['structuring_10k_ratio'] = len(just_under_10k) / len(outgoing_txns)
-            features['avg_structuring_amount'] = just_under_10k[cols['amount']].mean() if len(just_under_10k) > 0 else 0
+            amounts = outgoing_txns[cols['amount']].values
+            structuring_mask = (amounts >= 9000) & (amounts < 10000)
+            features['structuring_10k_ratio'] = structuring_mask.sum() / len(amounts)
+            features['avg_structuring_amount'] = amounts[structuring_mask].mean() if structuring_mask.any() else 0
             
-            # Round amount patterns
-            round_amounts = outgoing_txns[outgoing_txns[cols['amount']] % 1000 == 0]
-            features['round_amount_ratio'] = len(round_amounts) / len(outgoing_txns)
+            # Round amount patterns (vectorized)
+            round_mask = (amounts % 1000 == 0)
+            features['round_amount_ratio'] = round_mask.sum() / len(amounts)
+            
+            # Amount consistency (vectorized)
+            if len(amounts) > 2:
+                cv = np.std(amounts) / (np.mean(amounts) + 1e-8)
+                features['amount_consistency'] = 1 / (1 + cv)
+                features['amount_diversity_ratio'] = len(np.unique(amounts)) / len(amounts)
+            else:
+                features['amount_consistency'] = 0
+                features['amount_diversity_ratio'] = 1
         else:
             features['structuring_10k_ratio'] = 0
             features['avg_structuring_amount'] = 0
             features['round_amount_ratio'] = 0
+            features['amount_consistency'] = 0
+            features['amount_diversity_ratio'] = 1
         
-        # Temporal patterns
+        # Temporal patterns (optimized)
         if len(all_node_txns) > 1:
-            timestamps = pd.to_datetime(all_node_txns[cols['timestamp']]).sort_values()
-            time_diffs = timestamps.diff().dropna()
+            timestamps = all_node_txns['_timestamp_dt'].sort_values()
+            time_diffs_seconds = timestamps.diff().dt.total_seconds().dropna()
             
-            # Rapid sequence detection
-            rapid_sequences = time_diffs[time_diffs <= pd.Timedelta(minutes=5)]
-            features['rapid_sequence_ratio'] = len(rapid_sequences) / len(time_diffs) if len(time_diffs) > 0 else 0
+            # Rapid sequence detection (vectorized)
+            features['rapid_sequence_ratio'] = (time_diffs_seconds <= 300).sum() / len(time_diffs_seconds) if len(time_diffs_seconds) > 0 else 0
             
-            # Off-hours activity
-            hours = timestamps.dt.hour
-            off_hours_txns = hours[(hours < 8) | (hours > 18)]
-            features['off_hours_ratio'] = len(off_hours_txns) / len(timestamps)
+            # Off-hours activity (pre-computed)
+            hours = all_node_txns['_hour'].values
+            features['off_hours_ratio'] = ((hours < 8) | (hours > 18)).sum() / len(hours)
             
-            # Weekend activity
-            weekend_txns = timestamps[timestamps.dt.dayofweek >= 5]
-            features['weekend_ratio'] = len(weekend_txns) / len(timestamps)
+            # Weekend activity (pre-computed)
+            features['weekend_ratio'] = (all_node_txns['_dayofweek'].values >= 5).sum() / len(all_node_txns)
         else:
             features['rapid_sequence_ratio'] = 0
             features['off_hours_ratio'] = 0
             features['weekend_ratio'] = 0
         
-        # Relationship diversity
-        if len(outgoing_txns) > 0:
-            unique_receivers = outgoing_txns[cols['receiver']].nunique()
-            features['receiver_diversity'] = unique_receivers / len(outgoing_txns)
-        else:
-            features['receiver_diversity'] = 0
-            
-        if len(incoming_txns) > 0:
-            unique_senders = incoming_txns[cols['sender']].nunique()
-            features['sender_diversity'] = unique_senders / len(incoming_txns)
-        else:
-            features['sender_diversity'] = 0
-        
-        # Amount consistency patterns
-        if len(outgoing_txns) > 2:
-            amounts = outgoing_txns[cols['amount']].values
-            cv = np.std(amounts) / (np.mean(amounts) + 1e-8)  # Coefficient of variation
-            features['amount_consistency'] = 1 / (1 + cv)  # Higher = more consistent
-            
-            # Check for identical amounts (suspicious)
-            unique_amounts = len(np.unique(amounts))
-            features['amount_diversity_ratio'] = unique_amounts / len(amounts)
-        else:
-            features['amount_consistency'] = 0
-            features['amount_diversity_ratio'] = 1
+        # Relationship diversity (simple and fast)
+        features['receiver_diversity'] = outgoing_txns[cols['receiver']].nunique() / len(outgoing_txns) if len(outgoing_txns) > 0 else 0
+        features['sender_diversity'] = incoming_txns[cols['sender']].nunique() / len(incoming_txns) if len(incoming_txns) > 0 else 0
         
         results[node] = features
     
     return results
 
 def create_parallel_intelligent_node_aml_features(df, node_df, config, n_jobs=-1):
-    """Create sophisticated AML features using parallel processing"""
+    """OPTIMIZED: Create sophisticated AML features using maximum parallelization"""
     
     print("Creating intelligent node-level AML features (parallel)...", flush=True)
     start_time = time.time()
@@ -1115,30 +1151,46 @@ def create_parallel_intelligent_node_aml_features(df, node_df, config, n_jobs=-1
     cols = config['columns']
     nodes = node_df['node_id'].tolist()
     
-    # Determine optimal number of processes
+    # Determine optimal number of processes - USE ALL AVAILABLE CORES
     if n_jobs <= 0:
-        n_jobs = min(cpu_count(), 8)  # Cap at 8 to avoid memory issues
+        n_jobs = cpu_count()  # Use ALL available cores
     
-    # Create chunks for parallel processing
-    chunk_size = max(50, len(nodes) // (n_jobs * 4))  # Ensure reasonable chunk size
+    print(f"   Detected {cpu_count()} CPUs, using {n_jobs} cores for maximum parallelization", flush=True)
+    
+    # Create LARGER chunks for better throughput (fewer chunks = less overhead)
+    # Optimize for 515K nodes: ~16K nodes per core on 32 CPUs
+    chunk_size = max(1000, len(nodes) // (n_jobs * 2))  # Larger chunks, less overhead
     node_chunks = [nodes[i:i + chunk_size] for i in range(0, len(nodes), chunk_size)]
     
-    print(f"   Processing {len(nodes)} nodes in {len(node_chunks)} chunks using {n_jobs} cores", flush=True)
+    print(f"   Processing {len(nodes):,} nodes in {len(node_chunks)} chunks ({chunk_size:,} nodes/chunk)", flush=True)
+    print(f"   Estimated time: ~{len(node_chunks) / n_jobs * 5:.1f} minutes", flush=True)
     
     # Prepare arguments for multiprocessing
     args_list = [(chunk, df, cols) for chunk in node_chunks]
     
-    # Process chunks in parallel
+    # Process chunks in parallel with progress bar
     try:
         with Pool(processes=n_jobs) as pool:
-            chunk_results = list(tqdm(
-                pool.imap(process_node_chunk_for_aml_features, args_list),
-                total=len(args_list),
-                desc="Processing node chunks"
-            ))
+            chunk_results = []
+            with tqdm(total=len(args_list), desc="Processing node chunks", ncols=100) as pbar:
+                for result in pool.imap_unordered(process_node_chunk_for_aml_features, args_list, chunksize=1):
+                    chunk_results.append(result)
+                    pbar.update(1)
+                    # Print progress every 10 chunks
+                    if len(chunk_results) % 10 == 0:
+                        elapsed = time.time() - start_time
+                        rate = len(chunk_results) / elapsed
+                        remaining = (len(args_list) - len(chunk_results)) / rate
+                        print(f"   Progress: {len(chunk_results)}/{len(args_list)} chunks ({len(chunk_results)/len(args_list)*100:.1f}%) - "
+                              f"ETA: {remaining/60:.1f} min", flush=True)
     except Exception as e:
-        print(f"   Parallel processing failed, falling back to sequential: {e}", flush=True)
-        chunk_results = [process_node_chunk_for_aml_features(args) for args in args_list]
+        print(f"   ERROR in parallel processing: {e}", flush=True)
+        print(f"   Falling back to sequential processing...", flush=True)
+        chunk_results = []
+        for i, args in enumerate(args_list):
+            if i % 10 == 0:
+                print(f"   Processing chunk {i+1}/{len(args_list)}...", flush=True)
+            chunk_results.append(process_node_chunk_for_aml_features(args))
     
     # Combine results
     all_features = {}
@@ -1220,8 +1272,8 @@ def create_intelligent_node_aml_features(df, node_df, config):
 # VECTORIZED FEATURE ENGINEERING PIPELINE - OPTIMIZED FOR SPEED
 print("Starting vectorized feature engineering pipeline...", flush=True)
 
-# Initialize vectorized feature engineer
-feature_engineer = VectorizedFeatureEngineer(df_clean)
+# Initialize vectorized feature engineer with CONFIG
+feature_engineer = VectorizedFeatureEngineer(df_clean, CONFIG)
 
 # Run complete vectorized pipeline
 df_clean = feature_engineer.run_full_pipeline()
@@ -1460,6 +1512,87 @@ print(f"   Saved full feature engineered dataset: {full_dataset_path}", flush=Tr
 print(f"   Shape: {df_clean.shape} (all engineered features)", flush=True)
 
 
+# ============================================================================
+# GENERATE EDGE LIST FOR GNN TRAINING
+# ============================================================================
+print("\n" + "="*70, flush=True)
+print("GENERATING EDGE LIST FOR GNN TRAINING", flush=True)
+print("="*70, flush=True)
+
+cols = CONFIG['columns']
+
+# Create edge list with sender, receiver, and edge_type
+edge_list_data = {
+    'sender_id': df_clean[cols['sender']].values,
+    'receiver_id': df_clean[cols['receiver']].values,
+}
+
+# Add edge_type if it exists
+if 'edge_type' in df_clean.columns:
+    edge_list_data['edge_type'] = df_clean['edge_type'].values
+else:
+    # Default edge type if not computed
+    edge_list_data['edge_type'] = 0
+
+# Add edge target labels
+if cols['target'] in df_clean.columns:
+    edge_list_data['edge_label'] = df_clean[cols['target']].values
+
+# Add essential edge features for GNN training
+# Temporal features
+if 'Timestamp' in df_clean.columns:
+    edge_list_data['timestamp'] = df_clean['Timestamp'].values
+if 'hour' in df_clean.columns:
+    edge_list_data['hour'] = df_clean['hour'].values
+if 'dayofweek' in df_clean.columns:
+    edge_list_data['dayofweek'] = df_clean['dayofweek'].values
+if 'is_business_hours' in df_clean.columns:
+    edge_list_data['is_business_hours'] = df_clean['is_business_hours'].values
+if 'is_weekend' in df_clean.columns:
+    edge_list_data['is_weekend'] = df_clean['is_weekend'].values
+
+# Transaction amount features
+if cols['amount'] in df_clean.columns:
+    edge_list_data['amount'] = df_clean[cols['amount']].values
+if 'amount_log' in df_clean.columns:
+    edge_list_data['amount_log'] = df_clean['amount_log'].values
+if 'is_round_amount' in df_clean.columns:
+    edge_list_data['is_round_amount'] = df_clean['is_round_amount'].values
+if 'near_10k_threshold' in df_clean.columns:
+    edge_list_data['near_10k_threshold'] = df_clean['near_10k_threshold'].values
+if 'large_transaction' in df_clean.columns:
+    edge_list_data['large_transaction'] = df_clean['large_transaction'].values
+
+# Behavioral features
+if 'is_self_transaction' in df_clean.columns:
+    edge_list_data['is_self_transaction'] = df_clean['is_self_transaction'].values
+if 'is_rapid_sequence' in df_clean.columns:
+    edge_list_data['is_rapid_sequence'] = df_clean['is_rapid_sequence'].values
+if 'time_diff_minutes' in df_clean.columns:
+    edge_list_data['time_diff_minutes'] = df_clean['time_diff_minutes'].values
+
+# Payment format
+if 'Payment Format' in df_clean.columns:
+    edge_list_data['payment_format'] = df_clean['Payment Format'].values
+
+edge_list_df = pd.DataFrame(edge_list_data)
+
+# Save edge list
+edge_list_path = os.path.join(organized_output_dir, "edge_list.csv")
+edge_list_df.to_csv(edge_list_path, index=False)
+
+print(f"✓ Edge list saved: {edge_list_path}")
+print(f"   Total edges: {len(edge_list_df):,}")
+print(f"   Unique sender accounts: {edge_list_df['sender_id'].nunique():,}")
+print(f"   Unique receiver accounts: {edge_list_df['receiver_id'].nunique():,}")
+print(f"   Total unique accounts: {pd.concat([edge_list_df['sender_id'], edge_list_df['receiver_id']]).nunique():,}")
+print(f"   Columns: {list(edge_list_df.columns)}")
+print(f"   Edge features included: {len(edge_list_df.columns) - 2} (beyond sender/receiver)")
+print("\nEdge list format: sender_id, receiver_id, edge_type, edge_label, and {len(edge_list_df.columns) - 4} edge features")
+print("This file can be directly used by your GNN training pipeline!")
+print("="*70, flush=True)
+
+
 # VECTORIZED PROCESSING PERFORMANCE SUMMARY
 print("="*70, flush = True)
 print("VECTORIZED FEATURE ENGINEERING PERFORMANCE SUMMARY", flush = True)
@@ -1500,8 +1633,8 @@ print("  ✓ 5-15x faster processing speed", flush = True)
 print("  ✓ Memory-optimized data types (uint8, uint16, float32)", flush = True)
 print("  ✓ Single-pass aggregations instead of loops", flush = True)
 print("  ✓ Vectorized pandas operations", flush = True)
-print("  ✓ Smart sampling for large networks", flush = True)
-print("  ✓ Batch processing of centrality calculations", flush = True)
+print("  ✓ EDGE-LEVEL features DISABLED (node classification mode)", flush = True)
+print("  ✓ No sampling - processing full 515K account dataset", flush = True)
 print(flush = True)
 
 print("Key Money Laundering Detection Features:", flush = True)
@@ -1522,11 +1655,12 @@ print("Performance Optimizations Applied:", flush = True)
 print("  • Vectorized temporal calculations using pandas.dt accessor", flush = True)
 print("  • Single-pass multi-column aggregations", flush = True) 
 print("  • Efficient data type casting (reduced memory by ~60%)", flush = True)
-print("  • Smart network sampling for large graphs", flush = True)
-print("  • Batched centrality calculations", flush = True)
-print("  • Vectorized threshold and categorization operations", flush = True)
+print("  • DISABLED edge-level network features (not needed for node classification)", flush = True)
+print("  • DISABLED edge-level flow features (not needed for node classification)", flush = True)
+print("  • DISABLED edge-level AML features (not needed for node classification)", flush = True)
+print("  • Node-level features will be computed in ParallelNodeFeatureEngineer", flush = True)
 print(flush = True)
-print("Ready for AutoEncoder training and GNN model development!", flush = True)
+print("Ready for node-level feature engineering and AutoEncoder training!", flush = True)
 print("="*70, flush = True)
 
 
@@ -1548,7 +1682,7 @@ class AutoEncoder(nn.Module):
             encoder_layers.extend([
                 nn.Linear(prev_dim, dim),
                 nn.BatchNorm1d(dim),
-                nn.ReLU(),
+                nn.LeakyReLU(),
                 nn.Dropout(dropout_rate)
             ])
             prev_dim = dim
@@ -1564,7 +1698,7 @@ class AutoEncoder(nn.Module):
             if i < len(decoding_dims) - 1:
                 decoder_layers.extend([
                     nn.BatchNorm1d(dim),
-                    nn.ReLU(),
+                    nn.LeakyReLU(),
                     nn.Dropout(dropout_rate)
                 ])
             prev_dim = dim
@@ -1754,13 +1888,13 @@ def train_autoencoder(model, train_loader, val_loader, model_type='ae', epochs=1
         else:
             patience_counter += 1
         
-        # Print progress
-        if (epoch + 1) % 5 == 0:
-            print(f"   Epoch {epoch+1:3d}: Train={avg_train_loss:.4f}, Val={avg_val_loss:.4f}, "
-                  f"Recon={avg_val_recon:.4f}, KL={avg_val_kl:.4f}", flush = True)
+        # Print progress more frequently for better monitoring
+        if (epoch + 1) % 10 == 0 or epoch == 0:
+            print(f"   Epoch {epoch+1:3d}/{epochs}: Train={avg_train_loss:.4f}, Val={avg_val_loss:.4f} (Best: {best_val_loss:.4f}), "
+                  f"Recon={avg_val_recon:.4f}, KL={avg_val_kl:.4f}, Patience={patience_counter}/{patience}", flush = True)
         
         if patience_counter >= patience:
-            print(f"   Early stopping at epoch {epoch+1}", flush = True)
+            print(f"   Early stopping at epoch {epoch+1} (no improvement for {patience} epochs)", flush = True)
             break
     
     # Load best model
@@ -1812,18 +1946,29 @@ def train_and_evaluate_autoencoders(X, config):
     X_train, X_test = train_test_split(X_scaled, test_size=0.2, random_state=42)
     X_train, X_val = train_test_split(X_train, test_size=0.2, random_state=42)
     
-    # Create data loaders
+    # Create data loaders with optimized settings for large datasets
     batch_size = config['batch_size']
+    num_workers = min(4, cpu_count() // 2)  # Use some workers for data loading
+    
     train_dataset = TensorDataset(torch.FloatTensor(X_train), torch.zeros(len(X_train)))
     val_dataset = TensorDataset(torch.FloatTensor(X_val), torch.zeros(len(X_val)))
     test_dataset = TensorDataset(torch.FloatTensor(X_test), torch.zeros(len(X_test)))
     
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, 
+                             num_workers=num_workers, pin_memory=torch.cuda.is_available())
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
+                           num_workers=num_workers, pin_memory=torch.cuda.is_available())
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers, pin_memory=torch.cuda.is_available())
     
     input_dim = X_scaled.shape[1]
     print(f"Training data: {X_train.shape}, Validation: {X_val.shape}, Test: {X_test.shape}", flush = True)
+    print(f"Input dimensions: {input_dim}", flush = True)
+    print(f"Batch size: {batch_size}", flush = True)
+    print(f"Data loader workers: {num_workers}", flush = True)
+    print(f"GPU available: {torch.cuda.is_available()}", flush = True)
+    if torch.cuda.is_available():
+        print(f"GPU device: {torch.cuda.get_device_name(0)}", flush = True)
     
     results = {}
     models = {}
@@ -1832,20 +1977,36 @@ def train_and_evaluate_autoencoders(X, config):
     latent_dims = config['test_latent_dims']
     epochs = config['epochs']
     
+    print(f"\n{'='*70}", flush = True)
+    print(f"TRAINING PLAN:", flush = True)
+    print(f"  Latent dimensions to test: {latent_dims}", flush = True)
+    print(f"  Models per dimension: 2 (AutoEncoder + VAE)", flush = True)
+    print(f"  Total models to train: {len(latent_dims) * 2}", flush = True)
+    print(f"  Epochs per model: {epochs}", flush = True)
+    print(f"  Estimated training time: ~{len(latent_dims) * 2 * epochs / 60:.1f} minutes", flush = True)
+    print(f"{'='*70}\n", flush = True)
+    
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
+    total_models = len(latent_dims) * 2
+    current_model = 0
+    
     for latent_dim in latent_dims:
-        print(f"\nTesting latent dimension: {latent_dim}", flush = True)
+        print(f"\n{'='*70}", flush = True)
+        print(f"Testing latent dimension: {latent_dim}D", flush = True)
+        print(f"{'='*70}", flush = True)
         
         # Train AutoEncoder
-        print(f"   Training AutoEncoder...", flush = True)
+        current_model += 1
+        print(f"\n[{current_model}/{total_models}] Training AutoEncoder (latent_dim={latent_dim})...", flush = True)
         ae_model = AutoEncoder(input_dim, encoding_dims=[256, 128, 64, latent_dim])
         ae_trained, ae_history, ae_val_loss = train_autoencoder(
             ae_model, train_loader, val_loader, model_type='ae', epochs=epochs
         )
         
         # Train VAE
-        print(f"   Training VAE...", flush = True)
+        current_model += 1
+        print(f"\n[{current_model}/{total_models}] Training VAE (latent_dim={latent_dim})...", flush = True)
         vae_model = VariationalAutoEncoder(input_dim, latent_dim=latent_dim, hidden_dims=[256, 128, 64])
         vae_trained, vae_history, vae_val_loss = train_autoencoder(
             vae_model, train_loader, val_loader, model_type='vae', epochs=epochs
@@ -1920,9 +2081,9 @@ def train_and_evaluate_autoencoders(X, config):
             print(f"     Saved {model_name.upper()} model to: {model_path}", flush = True)
             print(f"     Saved {model_name.upper()} scaler to: {scaler_path}", flush = True)
             
-            print(f"     {model_name.upper()}: Val Loss={results[model_key]['val_loss']:.4f}, , flush = True"
+            print(f"     {model_name.upper()}: Val Loss={results[model_key]['val_loss']:.4f}, "
                   f"Correlation={quality_metrics['correlation']:.4f}, "
-                  f"Compression={compression_ratio:.2f}x")
+                  f"Compression={compression_ratio:.2f}x", flush = True)
     
     return results, models, scaler
 
@@ -1999,13 +2160,14 @@ def select_best_models_and_create_datasets(ae_results, ae_models, X, y_edge, y_n
     # Process ALL models instead of just the best ones
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
-    print(f"Processing {len(ae_results)} total models...", flush = True)
+    print(f"Processing {len(ae_results)} total models (all latent dimensions for both AE and VAE)...", flush = True)
+    print(f"Device: {device}", flush = True)
     
-    for model_key in ae_results.keys():
+    for idx, model_key in enumerate(ae_results.keys(), 1):
         result = ae_results[model_key]
         model_info = ae_models[model_key]
         
-        print(f"  Processing {result['model_name'].upper()} with latent_dim={result['latent_dim']}...", flush = True)
+        print(f"\n[{idx}/{len(ae_results)}] Processing {result['model_name'].upper()} with latent_dim={result['latent_dim']}...", flush = True)
         
         # Get compressed features efficiently
         model = model_info['model'].to(device)
@@ -2364,20 +2526,3 @@ print(f"   model, scaler = load_saved_models(model_type='vae', latent_dim=32, cl
 
 print(f"\n3. Process new data for inference:", flush=True)
 print(f"   compressed_features = process_new_data_for_inference(new_df, model_type='ae', latent_dim=32, classification_type='{CONFIG['classification_type']}')", flush=True)
-
-# Test the new directory structure and model loading
-print(f"Testing model loading...", flush=True)
-try:
-    # Try to load the best model from the new directory structure
-    best_latent_dim = 32  # Assuming 32 was the best from your output
-    model, scaler = load_saved_models(
-        model_type='ae', 
-        latent_dim=best_latent_dim, 
-        classification_type=CONFIG['classification_type']
-    )
-    print(f" Successfully loaded ae_{best_latent_dim} model from organized directory structure!", flush=True)
-except Exception as e:
-    print(f" Error loading models: {e}", flush=True)
-    print(f"This is expected if you haven't run the training cell yet.", flush=True)
-
-print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Code completed", flush=True)
