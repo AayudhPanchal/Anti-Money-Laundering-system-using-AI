@@ -22,6 +22,19 @@ This project detects money laundering accounts in the IBM AML transaction datase
    - `updated_training.py` adds a stratified mini-batch sampler and optional SMOTE oversampling.
 5. **Hyperparameter search** uses Optuna (`optuna_gnn_hpo.py`).
 
+## Results
+
+68 models were trained in a hyperparameter sweep on HI-Small: GAT (18 runs), PNA (18), RGCN (18) and GINE (14). The table below shows the best run of each architecture. All metrics are for the **laundering (positive) class**, because overall accuracy is meaningless at this level of imbalance.
+
+| Model | Precision | Recall | F1 | AUPRC |
+|---|---|---|---|---|
+| GAT | 0.3447 | 0.0277 | 0.0513 | 0.0100 |
+| GINE | 0.4023 | 0.0327 | 0.0605 | 0.0385 |
+| PNA | 0.9099 | 0.3054 | 0.4573 | 0.2491 |
+| **RGCN** | **0.9762** | **0.7600** | **0.8547** | **0.7432** |
+
+RGCN learns a separate transformation for each edge (transaction) type, and it was the best model by a wide margin. GAT and GINE learnt the easy majority class early but recovered almost no laundering accounts. PNA's multiple aggregators gave it a better summary of each neighbourhood than either of them.
+
 ## Repository layout
 
 | File | Purpose |
